@@ -178,7 +178,7 @@ Use `--include-runs` only for maintainer backups:
 - Do not disable antivirus protection globally. Build from source and verify hashes for distributed binaries.
 - The repository must not contain the Plants vs. Zombies executable, user game files, private databases, or portable Python/Node runtimes.
 - Plant card images under `public/assets/plants/` are documented in `public/assets/plants/SOURCE.md`. Review artwork redistribution rights before making a public release.
-- A repository license has not yet been selected. Add an explicit open-source license before publishing the GitHub repository.
+- AIZE Suite is licensed under the GNU General Public License v3.0. See `LICENSE` for the complete terms.
 
 ## Documentation
 

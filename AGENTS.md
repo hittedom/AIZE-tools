@@ -139,7 +139,7 @@ Do not use force-add to bypass these exclusions without explicit maintainer appr
 - Update the relevant file under `docs/` for execution-language, timing, database, or native-backend design changes.
 - Release packaging is maintainer-only and depends on local portable runtimes and manual assets that are not part of a clean source clone.
 - Plant artwork provenance is documented in `public/assets/plants/SOURCE.md`; review redistribution rights before a public release.
-- Do not create or change the repository license unless the maintainer explicitly selects one.
+- The repository is licensed under GNU GPL v3.0. Do not replace or alter the license without explicit maintainer approval.
 
 ## Git workflow
 

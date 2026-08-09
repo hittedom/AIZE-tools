@@ -178,7 +178,7 @@ AIZE Suite 是一个面向开发者的《植物大战僵尸》**我是僵尸无�
 - 不要建议用户全局关闭杀毒软件。建议从源码编译，并对发布的二进制文件核对哈希。
 - 仓库中不得包含《植物大战僵尸》游戏程序、用户游戏文件、私人数据库或便携 Python/Node 环境。
 - `public/assets/plants/` 下的植物卡片图片来源记录在 `public/assets/plants/SOURCE.md`。公开发布前应确认美术资源的再分发权利。
-- 当前仓库尚未选择开源许可证。发布到 GitHub 前应添加明确的开源许可证。
+- AIZE Suite 使用 GNU General Public License v3.0 开源，完整条款见 `LICENSE`。
 
 ## 文档
 
