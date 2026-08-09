@@ -1,0 +1,329 @@
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createServer } from "../src/server.js";
+import { AizeService, isStaleGameProcessError } from "../src/application/service.js";
+
+test("HTTP ???????????", async () => {
+  const filename = path.resolve(".test-data", `api-${process.pid}-${Date.now()}.sqlite`);
+  const server = createServer({ databaseFile: filename, adapter: "simulator" });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const health = await fetch(`http://127.0.0.1:${port}/health`).then((response) => response.json());
+  const template = await fetch(`http://127.0.0.1:${port}/api/language/template`).then((response) => response.json());
+  assert.equal(health.status, "ok"); assert.equal(template.version, 1);
+  await new Promise((resolve) => server.close(resolve));
+  for (const suffix of ["", "-shm", "-wal"]) fs.rmSync(`${filename}${suffix}`, { force: true });
+});
+
+test("database export endpoint returns a downloadable SQLite snapshot", async () => {
+  let exportCalls = 0;
+  const database = {
+    async exportTo(filename) {
+      exportCalls += 1;
+      fs.writeFileSync(filename, "SQLite snapshot");
+      return { solutions: 125 };
+    },
+    close() {}
+  };
+  const service = { async close() {} };
+  const server = createServer({ database, service });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const response = await fetch(`http://127.0.0.1:${port}/api/database/export`);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("content-type"), "application/vnd.sqlite3");
+  assert.match(response.headers.get("content-disposition"), /aize-solutions-.*\.db/);
+  assert.equal(response.headers.get("x-aize-solutions"), "125");
+  assert.equal(await response.text(), "SQLite snapshot");
+  assert.equal(exportCalls, 1);
+  await new Promise((resolve) => server.close(resolve));
+});
+
+test("IZE calculator endpoint receives the current 5x5 formation", async () => {
+  const filename = path.resolve(".test-data", `ize-api-${process.pid}-${Date.now()}.sqlite`);
+  let receivedFormation;
+  const server = createServer({
+    databaseFile: filename,
+    adapter: "simulator",
+    calculateIze: async (formation) => {
+      receivedFormation = formation;
+      return { mode: "standard", columns: ["pole"], rows: [{ row: 1, values: [{ text: "3", rating: 1 }] }] };
+    }
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const response = await fetch(`http://127.0.0.1:${port}/api/ize/calculate`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ formationText: "1\n150\nh t w 3 s\nz 1 y l j\nd h 5 h o\nh h b z c\nh h h 0 0" })
+  });
+  const result = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(receivedFormation.plants[0].join(" "), "h t w 3 s");
+  assert.equal(result.rows[0].values[0].text, "3");
+  await new Promise((resolve) => server.close(resolve));
+  for (const suffix of ["", "-shm", "-wal"]) fs.rmSync(`${filename}${suffix}`, { force: true });
+});
+
+test("native batch verification selects the configured RPZE jump-frame bridge", () => {
+  const service = new AizeService({}, { adapter: "toolkit", batchRpcCommand: "python311", batchRpcArgs: ["native/rpze_bridge.py"] });
+  const adapter = service.batchAdapterFactory(1, false);
+  assert.equal(adapter.command, "python311");
+  assert.deepEqual(adapter.args, ["native/rpze_bridge.py"]);
+  assert.equal(adapter.mode, "test");
+});
+
+test("native batch adapter is reused until service shutdown", async () => {
+  let created = 0;
+  let closed = 0;
+  const autoCollectValues = [];
+  const service = new AizeService({}, { adapter: "toolkit", batchRpcCommand: "unused" });
+  service.batchAdapterFactory = () => {
+    created += 1;
+    return {
+      async setAutoCollect(enabled) { autoCollectValues.push(enabled); },
+      async close() { closed += 1; }
+    };
+  };
+  assert.equal(service.getBatchAdapter(), service.getBatchAdapter());
+  assert.equal(created, 1);
+  assert.equal(await service.prepareBatchAdapter(), service.getBatchAdapter());
+  assert.deepEqual(autoCollectValues, [true]);
+  await service.close();
+  assert.equal(closed, 1);
+});
+
+test("stale Toolkit process errors are recognized for automatic reconnect", () => {
+  assert.equal(isStaleGameProcessError({ code: "NATIVE_RPC", message: "class std::runtime_error: The PVZ process has exited" }), true);
+  assert.equal(isStaleGameProcessError({ code: "NATIVE_RPC", message: "The PVZ process identity changed" }), true);
+  assert.equal(isStaleGameProcessError({ code: "NATIVE_EXIT", message: "Native bridge exited: 1" }), true);
+  assert.equal(isStaleGameProcessError({ code: "NATIVE_RPC", message: "ControllerError: pid 28544 - waitMutex: abandoned" }), true);
+  assert.equal(isStaleGameProcessError({ code: "NATIVE_RPC", message: "Placed zombie was not created" }), false);
+});
+
+test("plant placement reconnects after the previous PVZ process exits", async () => {
+  let staleClosed = false;
+  const staleAdapter = {
+    async placePlants() {
+      const error = new Error("class std::runtime_error: The PVZ process has exited");
+      error.code = "NATIVE_RPC";
+      throw error;
+    },
+    async close() { staleClosed = true; }
+  };
+  let freshClosed = false;
+  const freshAdapter = {
+    async placePlants() { return { ok: true, pid: 22, sun: 150 }; },
+    async close() { freshClosed = true; }
+  };
+  const service = new AizeService({}, { adapter: "toolkit", rpcCommand: "unused" });
+  const adapters = [staleAdapter, freshAdapter];
+  service.currentAdapterFactory = () => adapters.shift();
+  const result = await service.placeFormation("1\n150\nh h h h 1\n0 0 0 0 0\n0 0 0 0 0\n0 0 0 0 0\n0 0 0 0 0");
+  assert.equal(staleClosed, true);
+  assert.equal(freshClosed, true);
+  assert.equal(result.ok, true);
+  assert.equal(result.pid, 22);
+});
+
+test("field reset reuses its maintenance bridge until service shutdown", async () => {
+  let receivedFormation;
+  let created = 0;
+  let closed = false;
+  const service = new AizeService({}, {
+    adapter: "toolkit",
+    rpcCommand: "native/bin/aize_toolkit_bridge.exe",
+    maintenanceRpcCommand: "python311",
+    maintenanceRpcArgs: ["native/rpze_bridge.py"]
+  });
+  service.maintenanceAdapterFactory = () => {
+    created += 1;
+    return {
+    async resetField(formation) {
+      receivedFormation = formation;
+      return { ok: true, pid: 321, sun: 150, brainRows: [1, 3, 5] };
+    },
+    async close() { closed = true; }
+    };
+  };
+  const result = await service.resetField("1 3 5\n150\nh h h h h\n0 0 0 0 0\nh h h h h\n0 0 0 0 0\nh h h h h");
+  await service.resetField("1 3 5\n150\nh h h h h\n0 0 0 0 0\nh h h h h\n0 0 0 0 0\nh h h h h");
+  assert.deepEqual(receivedFormation.targetRows, [1, 3, 5]);
+  assert.equal(result.pid, 321);
+  assert.equal(created, 1);
+  assert.equal(closed, false);
+  await service.close();
+  assert.equal(closed, true);
+});
+
+test("field reset replaces the maintenance bridge after a PVZ restart", async () => {
+  let staleClosed = false;
+  let freshClosed = false;
+  const stale = {
+    async resetField() {
+      const error = new Error("RuntimeError: No running PlantsVsZombies.exe process was found");
+      error.code = "NATIVE_RPC";
+      throw error;
+    },
+    async close() { staleClosed = true; }
+  };
+  const fresh = {
+    async resetField() { return { ok: true, pid: 654, sun: 150, brainRows: [1] }; },
+    async close() { freshClosed = true; }
+  };
+  const service = new AizeService({}, { adapter: "toolkit", maintenanceRpcCommand: "python311" });
+  const adapters = [stale, fresh];
+  service.maintenanceAdapterFactory = () => adapters.shift();
+  const result = await service.resetField("1\n150\nh h h h h\n0 0 0 0 0\n0 0 0 0 0\n0 0 0 0 0\n0 0 0 0 0");
+  assert.equal(staleClosed, true);
+  assert.equal(result.pid, 654);
+  await service.close();
+  assert.equal(freshClosed, true);
+});
+
+test("execution endpoint always targets the current game", async () => {
+  let received;
+  const database = { close() {} };
+  const service = {
+    async execute(input) {
+      received = input;
+      return { success: true };
+    },
+    async close() {}
+  };
+  const server = createServer({ database, service });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const response = await fetch(`http://127.0.0.1:${port}/api/executions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ simulator: true, resetField: false, formationText: "formation", language: "language" })
+  }).then((item) => item.json());
+  assert.equal(response.success, true);
+  assert.equal(received.simulator, false);
+  assert.equal(received.resetField, false);
+  await new Promise((resolve) => server.close(resolve));
+});
+
+test("single-lane execution advances after a successful reset-field run", async () => {
+  let advanceCalls = 0;
+  const adapter = {
+    async start() {},
+    async snapshot() { return { timeCs: 1, sun: 150, plants: [], zombies: [], goalReached: true, targetRowsCompleted: [1] }; },
+    async advanceRound() {
+      advanceCalls += 1;
+      return { ok: true, completedRound: 1, nextRound: 2, nextBoardBrains: 5, giftDue: false, giftClaimed: true };
+    },
+    async setAutoCollect() {},
+    async setGameSpeed() {},
+    async close() {}
+  };
+  const database = { recordRun() {} };
+  const service = new AizeService(database, { adapter: "simulator" });
+  service.adapterFactory = () => adapter;
+  const result = await service.execute({
+    formationText: "1\n150\nh h h h h\n0 0 0 0 0\n0 0 0 0 0\n0 0 0 0 0\n0 0 0 0 0",
+    language: JSON.stringify({ version: 1, entry: "success", nodes: { success: { actions: [], transition: { type: "finish", result: "success" } } } }),
+    mode: "single-lane",
+    resetField: true
+  });
+  assert.equal(result.success, true);
+  assert.equal(result.advancedToRound, 2);
+  assert.equal(advanceCalls, 1);
+});
+
+test("formation placement endpoint writes the edited board to the current game", async () => {
+  let receivedFormationText;
+  const database = { close() {} };
+  const service = {
+    async placeFormation(formationText) {
+      receivedFormationText = formationText;
+      return { ok: true, formation: { initialSun: 150 } };
+    },
+    async close() {}
+  };
+  const server = createServer({ database, service });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const response = await fetch(`http://127.0.0.1:${port}/api/game/formation`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ formationText: "1 2 3 4 5\n150\nh h h h h\nh h h h h\nh h h h h\nh h h h h\nh h h h h" })
+  }).then((item) => item.json());
+  assert.equal(response.ok, true);
+  assert.equal(receivedFormationText.includes("150"), true);
+  await new Promise((resolve) => server.close(resolve));
+});
+
+test("field reset endpoint forwards the edited formation", async () => {
+  let receivedFormationText;
+  const database = { close() {} };
+  const service = {
+    async resetField(formationText) {
+      receivedFormationText = formationText;
+      return { ok: true, pid: 321, sun: 150, brainRows: [1, 3, 5] };
+    },
+    async close() {}
+  };
+  const server = createServer({ database, service });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const formationText = "1 3 5\n150\nh h h h h\n0 0 0 0 0\nh h h h h\n0 0 0 0 0\nh h h h h";
+  const response = await fetch(`http://127.0.0.1:${port}/api/game/reset`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ formationText })
+  }).then((item) => item.json());
+  assert.equal(receivedFormationText, formationText);
+  assert.equal(response.pid, 321);
+  assert.deepEqual(response.brainRows, [1, 3, 5]);
+  await new Promise((resolve) => server.close(resolve));
+});
+
+test("game speed endpoint accepts integer multipliers from 1 to 10", async () => {
+  let receivedMultiplier;
+  const database = { close() {} };
+  const service = {
+    async setGameSpeed(multiplier) {
+      receivedMultiplier = multiplier;
+      return { multiplier, frameDurationMs: 2, actualMultiplier: 5 };
+    },
+    async close() {}
+  };
+  const server = createServer({ database, service });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const response = await fetch(`http://127.0.0.1:${port}/api/game/speed`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ multiplier: 5 })
+  }).then((item) => item.json());
+  assert.equal(receivedMultiplier, 5);
+  assert.equal(response.actualMultiplier, 5);
+  await new Promise((resolve) => server.close(resolve));
+});
+
+test("game sun endpoint writes the requested initial sun to the current game", async () => {
+  let receivedSun;
+  const database = { close() {} };
+  const service = {
+    async setGameSun(sun) {
+      receivedSun = sun;
+      return { ok: true, sun };
+    },
+    async close() {}
+  };
+  const server = createServer({ database, service });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const response = await fetch(`http://127.0.0.1:${port}/api/game/sun`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ sun: 150 })
+  }).then((item) => item.json());
+  assert.equal(receivedSun, 150);
+  assert.equal(response.sun, 150);
+  await new Promise((resolve) => server.close(resolve));
+});

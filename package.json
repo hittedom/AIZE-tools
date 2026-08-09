@@ -1,0 +1,17 @@
+{
+  "name": "aize-suite",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node src/cli.js serve",
+    "build:native": "cmake -S native/toolkit_bridge -B native/toolkit_bridge/build -G \"Visual Studio 17 2022\" -A Win32 && cmake --build native/toolkit_bridge/build --config Release",
+    "build:ize-calculator": "cmake -S native/ize_calculator -B native/ize_calculator/build -G \"Visual Studio 17 2022\" -A Win32 && cmake --build native/ize_calculator/build --config Release",
+    "test": "node --test",
+    "check": "node --check src/server.js && node --check public/app.js",
+    "demo": "node src/cli.js execute examples/demo-formation.txt examples/demo-script.json",
+    "test:continuous": "node scripts/continuous-rush.mjs",
+    "ingest:single-lane": "node scripts/single-lane-ingest.mjs"
+  },
+  "engines": { "node": ">=24.0.0" }
+}

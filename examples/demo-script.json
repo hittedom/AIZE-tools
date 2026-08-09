@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "entry": "start",
+  "nodes": {
+    "start": {
+      "actions": [{ "op": "spawn", "zombies": [{ "id": "z1", "type": "football", "row": 1 }] }],
+      "transition": { "type": "goto", "target": "wait_goal" }
+    },
+    "wait_goal": {
+      "actions": [{ "op": "wait", "until": { "kind": "goal.reached" }, "timeoutCs": 4000, "pollCs": 5 }],
+      "transition": { "type": "branch", "condition": { "kind": "goal.reached" }, "then": "success", "else": "failure" }
+    },
+    "success": { "actions": [], "transition": { "type": "finish", "result": "success" } },
+    "failure": { "actions": [], "transition": { "type": "finish", "result": "failure", "reason": "??" } }
+  }
+}

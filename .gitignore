@@ -1,0 +1,61 @@
+# Dependencies and portable runtimes
+node_modules/
+.python311/
+.venv/
+venv/
+
+# Native build output
+build/
+native/bin/
+native/toolkit_bridge/build/
+native/ize_calculator/build/
+
+# Runtime data and local configuration
+data/
+config/runtime.json
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.pid
+
+# Logs and process output
+*.log
+*.out.log
+*.err.log
+.server.stdout.log
+.server.stderr.log
+
+# Tests, research, browser profiles, and scratch work
+.test-data/
+.research/
+.edge-e2e/
+.tmp-*/
+.tmp-*
+prompt.md
+peomptv2.md
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# CMake and compiler leftovers
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+*.obj
+*.pdb
+*.ilk
+*.recipe
+*.tlog
+
+# Editors and operating-system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
+~$*

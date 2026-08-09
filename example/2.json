@@ -1,0 +1,193 @@
+{
+  "version": 1,
+  "entry": "wait_n1",
+  "meta": {
+    "editor": "aize-visual-v1",
+    "visualNodes": [
+      {
+        "id": "n1",
+        "nodeMode": "normal",
+        "zombieType": "cone",
+        "row": 1,
+        "col": 7,
+        "emergeCol": 5,
+        "precisePrevious": "",
+        "conditionRows": [],
+        "terminationCondition": {
+          "kind": "row_completed",
+          "row": 1
+        },
+        "sunThreshold": null,
+        "placementDelayCs": 0,
+        "bundleWithPrevious": false
+      },
+      {
+        "id": "n2",
+        "nodeMode": "normal",
+        "zombieType": "pole",
+        "row": 1,
+        "col": 6,
+        "emergeCol": 5,
+        "precisePrevious": "",
+        "conditionRows": [
+          [
+            {
+              "kind": "node_finished",
+              "reference": "n1"
+            },
+            {
+              "kind": "plant_alive",
+              "plantRow": 1,
+              "plantCol": 1
+            }
+          ]
+        ],
+        "terminationCondition": {
+          "kind": "row_completed",
+          "row": 1
+        },
+        "sunThreshold": null,
+        "placementDelayCs": 0,
+        "bundleWithPrevious": false
+      }
+    ],
+    "executionTimeoutCs": 60000
+  },
+  "nodes": {
+    "wait_n1": {
+      "maxVisits": 1,
+      "actions": [
+        {
+          "op": "wait",
+          "until": {
+            "kind": "sun.gte",
+            "value": 75
+          },
+          "pollCs": 1
+        }
+      ],
+      "transition": {
+        "type": "branch",
+        "condition": {
+          "kind": "sun.gte",
+          "value": 75
+        },
+        "then": "spawn_n1",
+        "else": "failure"
+      }
+    },
+    "spawn_n1": {
+      "actions": [
+        {
+          "op": "spawn",
+          "zombies": [
+            {
+              "id": "n1_z1",
+              "type": "cone",
+              "row": 1,
+              "col": 7
+            }
+          ]
+        }
+      ],
+      "transition": {
+        "type": "goto",
+        "target": "wait_n2"
+      }
+    },
+    "wait_n2": {
+      "maxVisits": 1,
+      "actions": [
+        {
+          "op": "wait",
+          "until": {
+            "kind": "all",
+            "conditions": [
+              {
+                "kind": "all",
+                "conditions": [
+                  {
+                    "kind": "zombie.dead",
+                    "id": "n1_z1"
+                  },
+                  {
+                    "kind": "plant.alive",
+                    "row": 1,
+                    "col": 1
+                  }
+                ]
+              },
+              {
+                "kind": "sun.gte",
+                "value": 75
+              }
+            ]
+          },
+          "pollCs": 1
+        }
+      ],
+      "transition": {
+        "type": "branch",
+        "condition": {
+          "kind": "all",
+          "conditions": [
+            {
+              "kind": "all",
+              "conditions": [
+                {
+                  "kind": "zombie.dead",
+                  "id": "n1_z1"
+                },
+                {
+                  "kind": "plant.alive",
+                  "row": 1,
+                  "col": 1
+                }
+              ]
+            },
+            {
+              "kind": "sun.gte",
+              "value": 75
+            }
+          ]
+        },
+        "then": "spawn_n2",
+        "else": "failure"
+      }
+    },
+    "spawn_n2": {
+      "actions": [
+        {
+          "op": "spawn",
+          "zombies": [
+            {
+              "id": "n2_z1",
+              "type": "pole",
+              "row": 1,
+              "col": 6
+            }
+          ]
+        }
+      ],
+      "transition": {
+        "type": "goto",
+        "target": "success"
+      }
+    },
+    "success": {
+      "actions": [],
+      "transition": {
+        "type": "finish",
+        "result": "success"
+      }
+    },
+    "failure": {
+      "actions": [],
+      "transition": {
+        "type": "finish",
+        "result": "failure",
+        "reason": "放置条件超时或节点执行失败"
+      }
+    }
+  }
+}
