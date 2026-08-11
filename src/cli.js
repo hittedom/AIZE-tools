@@ -7,10 +7,10 @@ import { AizeService } from "./application/service.js";
 const [command = "serve", ...args] = process.argv.slice(2);
 const adapter = process.env.IZE_ADAPTER ?? "toolkit";
 const toolkitCommand = process.env.IZE_TOOLKIT_COMMAND ?? "native\\bin\\aize_toolkit_bridge.exe";
-const rpzeCommand = process.env.IZE_RPZE_COMMAND ?? process.env.IZE_RPC_COMMAND ?? "D:\\Code\\aize\\.python311\\python.exe";
+const rpzeCommand = process.env.IZE_RPZE_COMMAND ?? process.env.IZE_RPC_COMMAND ?? process.env.AIZE_PYTHON ?? path.resolve(".python311", "python.exe");
 const rpzeArgs = process.env.IZE_RPZE_ARGS ? JSON.parse(process.env.IZE_RPZE_ARGS) : process.env.IZE_RPC_ARGS ? JSON.parse(process.env.IZE_RPC_ARGS) : ["native/rpze_bridge.py"];
-const batchRpcCommand = process.env.IZE_BATCH_COMMAND ?? (adapter === "toolkit" ? toolkitCommand : rpzeCommand);
-const batchRpcArgs = process.env.IZE_BATCH_ARGS ? JSON.parse(process.env.IZE_BATCH_ARGS) : adapter === "toolkit" ? [] : rpzeArgs;
+const batchRpcCommand = process.env.IZE_BATCH_COMMAND ?? rpzeCommand;
+const batchRpcArgs = process.env.IZE_BATCH_ARGS ? JSON.parse(process.env.IZE_BATCH_ARGS) : rpzeArgs;
 const maintenanceRpcCommand = process.env.IZE_MAINTENANCE_COMMAND ?? (adapter === "toolkit" ? toolkitCommand : rpzeCommand);
 const maintenanceRpcArgs = process.env.IZE_MAINTENANCE_ARGS ? JSON.parse(process.env.IZE_MAINTENANCE_ARGS) : adapter === "toolkit" ? [] : rpzeArgs;
 const config = {

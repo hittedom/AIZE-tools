@@ -1,12 +1,13 @@
 import { spawn } from "node:child_process";
 import readline from "node:readline";
+import { performance } from "node:perf_hooks";
 import { AppError } from "../domain/errors.js";
 
 export class JsonRpcAdapter {
-  constructor(command, args = [], mode = "current") { this.command = command; this.args = args; this.mode = mode; this.sequence = 0; this.pending = new Map(); }
+  constructor(command, args = [], mode = "current", environment = {}) { this.command = command; this.args = args; this.mode = mode; this.environment = environment; this.sequence = 0; this.pending = new Map(); this.rpcMetrics = new Map(); }
   async connect() {
     if (this.child) return;
-    this.child = spawn(this.command, this.args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, env: { ...process.env, AIZE_RPZE_MODE: this.mode } });
+    this.child = spawn(this.command, this.args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, env: { ...process.env, AIZE_RPZE_MODE: this.mode, ...this.environment } });
     this.child.stderr.on("data", (chunk) => process.stderr.write(`[native] ${chunk}`));
     readline.createInterface({ input: this.child.stdout }).on("line", (line) => {
       let message; try { message = JSON.parse(line); } catch { return; }
@@ -19,8 +20,21 @@ export class JsonRpcAdapter {
   }
   call(method, params) {
     const id = ++this.sequence;
-    return new Promise((resolve, reject) => { this.pending.set(id, { resolve, reject }); this.child.stdin.write(`${JSON.stringify({ id, method, params })}\n`); });
+    const started = performance.now();
+    return new Promise((resolve, reject) => {
+      const finish = (operation) => (value) => {
+        const metric = this.rpcMetrics.get(method) ?? { calls: 0, wallTimeMs: 0 };
+        metric.calls += 1;
+        metric.wallTimeMs += performance.now() - started;
+        this.rpcMetrics.set(method, metric);
+        operation(value);
+      };
+      this.pending.set(id, { resolve: finish(resolve), reject: finish(reject) });
+      this.child.stdin.write(`${JSON.stringify({ id, method, params })}\n`);
+    });
   }
+  timingMetrics() { return Object.fromEntries([...this.rpcMetrics].map(([method, metric]) => [method, { calls: metric.calls, wallTimeMs: Math.round(metric.wallTimeMs * 100) / 100 }])); }
+  resetTimingMetrics() { this.rpcMetrics.clear(); }
   async start(formation) { await this.connect(); return this.call("start", { formation }); }
   async attach(formation) { await this.connect(); return this.call("attach", { formation }); }
   async placePlants(formation) { await this.connect(); return this.call("placePlants", { formation }); }
@@ -36,5 +50,12 @@ export class JsonRpcAdapter {
   async setAutoCollect(enabled) { await this.connect(); return this.call("setAutoCollect", { enabled }); }
   async gameSpeedStatus() { await this.connect(); return this.call("gameSpeedStatus", {}); }
   async setGameSpeed(multiplier) { await this.connect(); return this.call("setGameSpeed", { multiplier }); }
+  async detach() {
+    if (!this.child) return null;
+    const result = await this.call("detach", {});
+    this.child.kill();
+    this.child = null;
+    return result;
+  }
   async close() { if (!this.child) return; try { await this.call("close", {}); } catch {} this.child.kill(); this.child = null; }
 }

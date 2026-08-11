@@ -4,7 +4,10 @@ import { executeScript, runTrials } from "../domain/executor.js";
 import { SimulatorAdapter } from "../adapters/simulator.js";
 import { JsonRpcAdapter } from "../adapters/rpc.js";
 import { AppError } from "../domain/errors.js";
+import { randomUUID } from "node:crypto";
 import { loadTimingConfig } from "../infrastructure/timing-config.js";
+import { findDeterministicSolutions } from "./deterministic-solutions.js";
+import { buildCandidateScript, createSingleLaneFormation, generateSingleLaneCandidates } from "./single-lane-solver.js";
 
 export class AizeService {
   constructor(database, config = {}) {
@@ -23,6 +26,30 @@ export class AizeService {
   }
   validateLanguage(input) { const script = parseScript(input); return { ...validateScript(script), script }; }
   template() { return scriptTemplate(); }
+
+  listPlacementTemplates() {
+    return this.database.listTemplates();
+  }
+
+  savePlacementTemplate(input, id = null) {
+    const name = String(input?.name ?? "").trim();
+    if (!name || name.length > 100) throw new AppError("TEMPLATE_NAME", "Template name must contain 1-100 characters", 400);
+    if (!Array.isArray(input?.nodes) || !input.nodes.length || input.nodes.length > 500) throw new AppError("TEMPLATE_NODES", "Template must contain 1-500 placement nodes", 400);
+    const executionTimeoutCs = Number(input.executionTimeoutCs ?? 60000);
+    if (!Number.isInteger(executionTimeoutCs) || executionTimeoutCs < 100) throw new AppError("TEMPLATE_TIMEOUT", "Template execution timeout must be at least 100cs", 400);
+    if (input.variableRow !== undefined && typeof input.variableRow !== "boolean") throw new AppError("TEMPLATE_VARIABLE_ROW", "variableRow must be boolean", 400);
+    try {
+      return this.database.saveTemplate({ id: id || String(input.id || randomUUID()), name, nodes: input.nodes, executionTimeoutCs, variableRow: input.variableRow === true });
+    } catch (error) {
+      if (/UNIQUE constraint failed:\s*placement_templates\.name/i.test(error?.message ?? "")) throw new AppError("TEMPLATE_NAME_EXISTS", `Template name already exists: ${name}`, 409);
+      throw error;
+    }
+  }
+
+  deletePlacementTemplate(id) {
+    if (!this.database.deleteTemplate(String(id))) throw new AppError("TEMPLATE_NOT_FOUND", "Placement template was not found", 404);
+    return { deleted: true, id: String(id) };
+  }
 
   adapterFactory(seed = 1, forceSimulator = false, purpose = "current") {
     if (!forceSimulator && ["toolkit", "rpze", "rpc"].includes(this.config.adapter)) {
@@ -89,6 +116,11 @@ export class AizeService {
       ? await this.withCurrentAdapterRetry(run)
       : await run(this.adapterFactory(Date.now(), true, "current"));
     this.database.recordRun(result, mode);
+    if (result.success) this.database.recordSolutionCandidate?.({
+      formationText: serializeFormation(formation), script: parsedScript,
+      requiredSun: result.sunSpent, minInitialSun: result.minInitialSun,
+      testType: "single", trials: 1
+    });
     return { ...result, resetField };
   }
 
@@ -128,23 +160,122 @@ export class AizeService {
       summary = await run();
     }
     const admissionAccepted = summary.accepted && summary.trials >= 200 && summary.successRate >= 0.98;
-    if (!admissionAccepted || !store) return { ...summary, accepted: admissionAccepted, verificationMode: simulator ? "simulator" : "native", stored: false };
+    if (summary.accepted) this.database.recordSolutionCandidate?.({
+      formationText: serializeFormation(formation), script,
+      requiredSun: summary.avgSunSpent, minInitialSun: summary.minInitialSun,
+      testType: "batch", trials: summary.trials
+    });
+    if (!admissionAccepted || !store) return { ...summary, accepted: admissionAccepted, verificationMode: simulator ? "simulator" : "native", stored: false, storeRequested: store };
     const saved = this.database.saveVerified({
       plantKey: canonicalPlantKey(formation), formationText: serializeFormation(formation), targetRows: formation.targetRows,
       script, avgSunSpent: summary.avgSunSpent, minInitialSun: summary.minInitialSun,
       successRate: summary.successRate, avgDurationCs: summary.avgDurationCs, trials
     });
-    return { ...summary, accepted: admissionAccepted, verificationMode: simulator ? "simulator" : "native", stored: !saved.rejected, database: saved };
+    return { ...summary, accepted: admissionAccepted, verificationMode: simulator ? "simulator" : "native", stored: !saved.rejected, storeRequested: store, database: saved };
+  }
+
+  admitVerified({ formationText, language, summary }) {
+    const formation = parseFormation(formationText);
+    const script = parseScript(language);
+    const trials = Number(summary?.trials);
+    const successes = Number(summary?.successes);
+    if (!Number.isInteger(trials) || trials < 200) throw new AppError("ADMISSION_TRIALS", "Distributed admission requires at least 200 completed trials", 400);
+    if (!Number.isInteger(successes) || successes < 0 || successes > trials) throw new AppError("ADMISSION_SUCCESSES", "Distributed admission successes are invalid", 400);
+    const successRate = successes / trials;
+    const accepted = successes >= 196 && successRate >= 0.98;
+    if (!accepted) return { ...summary, trials, successes, successRate, accepted: false, stored: false };
+    const avgSunSpent = finiteMetric(summary.avgSunSpent, "avgSunSpent");
+    const avgDurationCs = finiteMetric(summary.avgDurationCs, "avgDurationCs");
+    const minInitialSun = finiteMetric(summary.minInitialSun, "minInitialSun");
+    this.database.recordSolutionCandidate?.({
+      formationText: serializeFormation(formation), script,
+      requiredSun: avgSunSpent, minInitialSun,
+      testType: "distributed-batch", trials
+    });
+    const saved = this.database.saveVerified({
+      plantKey: canonicalPlantKey(formation), formationText: serializeFormation(formation), targetRows: formation.targetRows,
+      script, avgSunSpent, minInitialSun, successRate, avgDurationCs, trials
+    });
+    return { ...summary, trials, successes, successRate, accepted: true, verificationMode: "distributed-native", stored: !saved.rejected, database: saved };
   }
 
   query(formationText) {
     const formation = parseFormation(formationText);
+    const deterministic = findDeterministicSolutions(formation);
     const row = this.database.findBest(canonicalPlantKey(formation), formation.targetRows, formation.initialSun);
-    if (!row) return null;
-    return {
+    const stored = row ? {
       id: row.id, language: JSON.parse(row.script_json), avgSunSpent: row.avg_sun_spent,
       minInitialSun: row.min_initial_sun, successRate: row.success_rate,
-      avgDurationCs: row.avg_duration_cs, trials: row.trials
+      avgDurationCs: row.avg_duration_cs, trials: row.trials, source: "database"
+    } : null;
+    const candidates = deterministic.map((candidate) => ({
+      language: candidate.language,
+      avgSunSpent: candidate.cost,
+      minInitialSun: candidate.cost,
+      successRate: 1,
+      avgDurationCs: null,
+      trials: 0,
+      source: candidate.source,
+      ruleId: candidate.ruleId,
+      name: candidate.name,
+      guarantee: candidate.guarantee,
+      optimality: candidate.optimality
+    }));
+    if (stored) candidates.push(stored);
+    candidates.sort((left, right) => left.avgSunSpent - right.avgSunSpent || Number(left.source !== "database") - Number(right.source !== "database"));
+    if (!candidates.length) return null;
+    return { ...candidates[0], alternatives: candidates.slice(1) };
+  }
+
+  async querySingleLane({ formationText, row }, calculateIze) {
+    const formation = parseFormation(formationText);
+    const targetRow = Number(row);
+    if (!Number.isInteger(targetRow) || targetRow < 1 || targetRow > 5) throw new AppError("SINGLE_LANE_ROW", "Single-lane query row must be between 1 and 5", 400);
+    if (typeof calculateIze !== "function") throw new AppError("IZE_CALCULATOR_CONFIG", "IZE calculator is not configured", 500);
+    const plantRow = formation.plants[targetRow - 1].map(String);
+    const singleLane = createSingleLaneFormation(plantRow, formation.initialSun);
+    const singleLaneText = serializeFormation(singleLane);
+    const storedRow = this.database.findBest(canonicalPlantKey(singleLane), singleLane.targetRows, singleLane.initialSun);
+    if (storedRow) {
+      return {
+        row: targetRow,
+        plantRow,
+        formationText: singleLaneText,
+        source: "database",
+        solutions: [{
+          id: `database-${storedRow.id}`,
+          name: "??????",
+          source: "database",
+          language: JSON.parse(storedRow.script_json),
+          avgSunSpent: storedRow.avg_sun_spent,
+          minInitialSun: storedRow.min_initial_sun,
+          successRate: storedRow.success_rate,
+          avgDurationCs: storedRow.avg_duration_cs,
+          trials: storedRow.trials
+        }]
+      };
+    }
+    const calculation = await calculateIze(singleLane);
+    const candidates = generateSingleLaneCandidates(calculation, { row: plantRow, maxCost: singleLane.initialSun })
+      .filter((candidate) => candidate.source === "calculator")
+      .slice(0, 8);
+    return {
+      row: targetRow,
+      plantRow,
+      formationText: singleLaneText,
+      source: "calculator",
+      calculation,
+      solutions: candidates.map((candidate) => ({
+        id: candidate.id,
+        name: candidate.hint || candidate.id,
+        source: "calculator",
+        avgSunSpent: candidate.cost,
+        minInitialSun: candidate.cost,
+        successRate: null,
+        avgDurationCs: null,
+        trials: 0,
+        language: buildCandidateScript(candidate, plantRow, { executionTimeoutCs: loadTimingConfig().executionTimeoutCs, pollCs: 20 })
+      }))
     };
   }
 
@@ -258,6 +389,12 @@ export class AizeService {
       return run();
     }
   }
+}
+
+function finiteMetric(value, name) {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number < 0) throw new AppError("ADMISSION_METRIC", `${name} must be a non-negative finite number`, 400);
+  return number;
 }
 
 export function isStaleGameProcessError(error) {

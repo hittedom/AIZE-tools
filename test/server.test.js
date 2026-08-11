@@ -67,6 +67,34 @@ test("IZE calculator endpoint receives the current 5x5 formation", async () => {
   for (const suffix of ["", "-shm", "-wal"]) fs.rmSync(`${filename}${suffix}`, { force: true });
 });
 
+test("placement template HTTP API persists, updates and deletes templates", async () => {
+  const filename = path.resolve(".test-data", `template-api-${process.pid}-${Date.now()}.sqlite`);
+  const server = createServer({ databaseFile: filename, adapter: "simulator" });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}/api/placement-templates`;
+  const createdResponse = await fetch(base, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ id: "browser-template", name: "Browser Template", nodes: [{ id: "n1", zombieType: "imp", row: 1, col: 6 }], executionTimeoutCs: 60000, variableRow: true })
+  });
+  const created = await createdResponse.json();
+  assert.equal(createdResponse.status, 201);
+  assert.equal(created.template.id, "browser-template");
+  let templates = await fetch(base).then((response) => response.json());
+  assert.equal(templates.templates.length, 1);
+  const updated = await fetch(`${base}/browser-template`, {
+    method: "PUT", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ ...created.template, name: "Renamed Template" })
+  }).then((response) => response.json());
+  assert.equal(updated.template.name, "Renamed Template");
+  const deleted = await fetch(`${base}/browser-template`, { method: "DELETE" }).then((response) => response.json());
+  assert.equal(deleted.deleted, true);
+  templates = await fetch(base).then((response) => response.json());
+  assert.deepEqual(templates.templates, []);
+  await new Promise((resolve) => server.close(resolve));
+  for (const suffix of ["", "-shm", "-wal"]) fs.rmSync(`${filename}${suffix}`, { force: true });
+});
+
 test("native batch verification selects the configured RPZE jump-frame bridge", () => {
   const service = new AizeService({}, { adapter: "toolkit", batchRpcCommand: "python311", batchRpcArgs: ["native/rpze_bridge.py"] });
   const adapter = service.batchAdapterFactory(1, false);
@@ -93,6 +121,28 @@ test("native batch adapter is reused until service shutdown", async () => {
   assert.deepEqual(autoCollectValues, [true]);
   await service.close();
   assert.equal(closed, 1);
+});
+
+test("distributed admission stores only a 196 of 200 result", () => {
+  let saved;
+  let candidate;
+  const service = new AizeService({
+    saveVerified(record) { saved = record; return { updated: true }; },
+    recordSolutionCandidate(record) { candidate = record; }
+  });
+  const formationText = "1\n2000\nh h h h h\n0 0 0 0 0\n0 0 0 0 0\n0 0 0 0 0\n0 0 0 0 0";
+  const language = { version: 1, entry: "success", nodes: { success: { actions: [], transition: { type: "finish", result: "success" } } } };
+  const rejected = service.admitVerified({ formationText, language, summary: { trials: 200, successes: 195, avgSunSpent: 50, avgDurationCs: 100, minInitialSun: 50 } });
+  assert.equal(rejected.accepted, false);
+  assert.equal(candidate, undefined);
+  const accepted = service.admitVerified({ formationText, language, summary: { trials: 200, successes: 196, avgSunSpent: 50, avgDurationCs: 100, minInitialSun: 50 } });
+  assert.equal(accepted.accepted, true);
+  assert.equal(accepted.stored, true);
+  assert.equal(saved.successRate, 0.98);
+  assert.equal(saved.trials, 200);
+  assert.equal(candidate.testType, "distributed-batch");
+  assert.equal(candidate.requiredSun, 50);
+  assert.equal(candidate.minInitialSun, 50);
 });
 
 test("stale Toolkit process errors are recognized for automatic reconnect", () => {
@@ -209,6 +259,7 @@ test("execution endpoint always targets the current game", async () => {
 
 test("single-lane execution advances after a successful reset-field run", async () => {
   let advanceCalls = 0;
+  let candidate;
   const adapter = {
     async start() {},
     async snapshot() { return { timeCs: 1, sun: 150, plants: [], zombies: [], goalReached: true, targetRowsCompleted: [1] }; },
@@ -220,7 +271,7 @@ test("single-lane execution advances after a successful reset-field run", async 
     async setGameSpeed() {},
     async close() {}
   };
-  const database = { recordRun() {} };
+  const database = { recordRun() {}, recordSolutionCandidate(record) { candidate = record; } };
   const service = new AizeService(database, { adapter: "simulator" });
   service.adapterFactory = () => adapter;
   const result = await service.execute({
@@ -232,6 +283,32 @@ test("single-lane execution advances after a successful reset-field run", async 
   assert.equal(result.success, true);
   assert.equal(result.advancedToRound, 2);
   assert.equal(advanceCalls, 1);
+  assert.equal(candidate.testType, "single");
+  assert.equal(candidate.trials, 1);
+  assert.equal(candidate.requiredSun, result.sunSpent);
+  assert.equal(candidate.minInitialSun, result.minInitialSun);
+});
+
+test("accepted multi-trial verification records a solution candidate without formal admission", async () => {
+  const candidates = [];
+  const service = new AizeService({ recordSolutionCandidate(record) { candidates.push(record); } }, { adapter: "simulator" });
+  service.batchAdapterFactory = () => ({
+    async start(formation) { this.formation = formation; },
+    async snapshot() { return { timeCs: 1, sun: 150, plants: [], zombies: [], goalReached: true, targetRowsCompleted: [1] }; },
+    async close() {}
+  });
+  const result = await service.verify({
+    formationText: "1\n150\nh h h h h\n0 0 0 0 0\n0 0 0 0 0\n0 0 0 0 0\n0 0 0 0 0",
+    language: { version: 1, entry: "success", nodes: { success: { actions: [], transition: { type: "finish", result: "success" } } } },
+    trials: 2, minSuccessRate: 1, store: false, simulator: true
+  });
+  assert.equal(result.successes, 2);
+  assert.equal(result.accepted, false);
+  assert.equal(candidates.length, 1);
+  assert.equal(candidates[0].testType, "batch");
+  assert.equal(candidates[0].trials, 2);
+  assert.equal(candidates[0].requiredSun, result.avgSunSpent);
+  assert.equal(candidates[0].minInitialSun, result.minInitialSun);
 });
 
 test("formation placement endpoint writes the edited board to the current game", async () => {

@@ -16,7 +16,7 @@ const DEFAULT_TIMING_CONFIG = Object.freeze({
 });
 let activeTimingConfig = { ...DEFAULT_TIMING_CONFIG };
 
-export function createVisualEditor({ api, toast, timingConfig = DEFAULT_TIMING_CONFIG, reloadTimingConfig }) {
+export function createVisualEditor({ api, toast, timingConfig = DEFAULT_TIMING_CONFIG, reloadTimingConfig, onQuerySingleLane }) {
   applyTimingConfig(timingConfig);
   const templateStorageKey = "aize:zombie-placement-templates:v1";
   const state = { nodes: [], sequence: 0, activeNodeId: null, executionTimeoutCs: activeTimingConfig.executionTimeoutCs, globalRow: 1, globalCol: 6, templates: loadTemplates(templateStorageKey) };
@@ -58,14 +58,17 @@ export function createVisualEditor({ api, toast, timingConfig = DEFAULT_TIMING_C
   document.querySelector("#paste-code").addEventListener("click", pasteCode);
   document.querySelector("#validate").addEventListener("click", validateCode);
   renderQuickPanel();
+  syncPersistentTemplates().catch((error) => toast(`\u6a21\u677f\u52a0\u8f7d\u5931\u8d25\uff1a${error.message}`));
 
   function renderQuickPanel() {
     quickPanel.innerHTML = `
       <div class="quick-panel-row"><strong>僵尸面板</strong><label>全局位置 <select data-global-row>${numberOptions(1, 5, state.globalRow)}</select>-<select data-global-col>${numberOptions(1, 9, state.globalCol)}</select></label></div>
+      <div class="quick-panel-query"><button type="button" data-query-single-lane class="secondary">&#26597;&#35810;&#20840;&#23616;&#34892;&#21333;&#30772;</button></div>
       <div class="zombie-buttons">${ZOMBIES.map((zombie) => `<button type="button" data-quick-zombie="${zombie.value}" class="secondary"><strong>${zombie.label}</strong><small>${zombie.cost}\u9633\u5149 \u00b7 ${formatPeas(zombie.hp)}\u8c4c\u8c46\u8840</small></button>`).join("")}</div>
       <div class="template-tools"><strong>放置模板</strong><select data-template-select><option value="">选择已保存模板</option>${state.templates.map((template) => `<option value="${template.id}">${escapeHtml(template.name)} · ${template.nodes.length}节点 · ${template.variableRow ? "不定行" : "固定行"}</option>`).join("")}</select><label class="template-option"><input type="checkbox" data-template-variable-row>保存为不定行</label><label class="template-option" data-template-target-wrap hidden>插入到第<select data-template-target-row>${numberOptions(1, 5, state.globalRow)}</select>行</label><button type="button" data-save-template class="secondary">保存当前为模板</button><button type="button" data-insert-template>插入模板</button><button type="button" data-rename-template class="secondary">修改名称</button><button type="button" data-delete-template class="secondary">删除模板</button></div>`;
     quickPanel.querySelector("[data-global-row]").addEventListener("change", (event) => { state.globalRow = Number(event.target.value); });
     quickPanel.querySelector("[data-global-col]").addEventListener("change", (event) => { state.globalCol = Number(event.target.value); });
+    quickPanel.querySelector("[data-query-single-lane]").addEventListener("click", () => onQuerySingleLane?.(state.globalRow));
     quickPanel.querySelectorAll("[data-quick-zombie]").forEach((button) => button.addEventListener("click", () => {
       const zombieType = button.dataset.quickZombie;
       const valid = zombieType === "bungee" ? state.globalCol >= 1 && state.globalCol <= 5 : state.globalCol >= 6 && state.globalCol <= 9;
@@ -75,22 +78,21 @@ export function createVisualEditor({ api, toast, timingConfig = DEFAULT_TIMING_C
       }
       addNode({ zombieType, row: state.globalRow, col: state.globalCol });
     }));
-    quickPanel.querySelector("[data-save-template]").addEventListener("click", saveCurrentTemplate);
+    quickPanel.querySelector("[data-save-template]").addEventListener("click", () => saveCurrentTemplate().catch((error) => toast(`\u6a21\u677f\u4fdd\u5b58\u5931\u8d25\uff1a${error.message}`)));
     quickPanel.querySelector("[data-insert-template]").addEventListener("click", insertSelectedTemplate);
-    quickPanel.querySelector("[data-rename-template]").addEventListener("click", renameSelectedTemplate);
-    quickPanel.querySelector("[data-delete-template]").addEventListener("click", deleteSelectedTemplate);
+    quickPanel.querySelector("[data-rename-template]").addEventListener("click", () => renameSelectedTemplate().catch((error) => toast(`\u6a21\u677f\u91cd\u547d\u540d\u5931\u8d25\uff1a${error.message}`)));
+    quickPanel.querySelector("[data-delete-template]").addEventListener("click", () => deleteSelectedTemplate().catch((error) => toast(`\u6a21\u677f\u5220\u9664\u5931\u8d25\uff1a${error.message}`)));
     quickPanel.querySelector("[data-template-select]").addEventListener("change", updateTemplateRowChooser);
   }
 
-  function saveCurrentTemplate() {
+  async function saveCurrentTemplate() {
     if (!state.nodes.length) return toast("当前没有可保存的放置节点");
     const name = window.prompt("模板名称", `模板${state.templates.length + 1}`)?.trim();
     if (!name) return;
     if (templateNameExists(state.templates, name)) return toast(`模板名称“${name}”已存在`);
     const variableRow = quickPanel.querySelector("[data-template-variable-row]").checked;
-    state.templates.push({ id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, name, nodes: structuredClone(state.nodes), executionTimeoutCs: state.executionTimeoutCs, variableRow });
-    persistTemplates(templateStorageKey, state.templates);
-    renderQuickPanel();
+    await api("/api/placement-templates", { method: "POST", body: JSON.stringify({ name, nodes: state.nodes, executionTimeoutCs: state.executionTimeoutCs, variableRow }) });
+    await refreshTemplates();
     toast(`已保存模板：${name}`);
   }
 
@@ -109,16 +111,15 @@ export function createVisualEditor({ api, toast, timingConfig = DEFAULT_TIMING_C
     toast(`已插入模板：${template.name}${template.variableRow ? `（第${targetRow}行）` : ""}`);
   }
 
-  function renameSelectedTemplate() {
+  async function renameSelectedTemplate() {
     const templateId = quickPanel.querySelector("[data-template-select]").value;
     const template = state.templates.find((item) => item.id === templateId);
     if (!template) return toast("请先选择模板");
     const name = window.prompt("修改模板名称", template.name)?.trim();
     if (!name || name === template.name) return;
     if (templateNameExists(state.templates, name, template.id)) return toast(`模板名称“${name}”已存在`);
-    template.name = name;
-    persistTemplates(templateStorageKey, state.templates);
-    renderQuickPanel();
+    await api(`/api/placement-templates/${encodeURIComponent(template.id)}`, { method: "PUT", body: JSON.stringify({ ...template, name }) });
+    await refreshTemplates();
     toast(`模板已重命名为：${name}`);
   }
 
@@ -128,15 +129,32 @@ export function createVisualEditor({ api, toast, timingConfig = DEFAULT_TIMING_C
     quickPanel.querySelector("[data-template-target-wrap]").hidden = !template?.variableRow;
   }
 
-  function deleteSelectedTemplate() {
+  async function deleteSelectedTemplate() {
     const templateId = quickPanel.querySelector("[data-template-select]").value;
     const template = state.templates.find((item) => item.id === templateId);
     if (!template) return toast("请先选择模板");
     if (!window.confirm(`确定删除模板“${template.name}”吗？`)) return;
-    state.templates = state.templates.filter((item) => item.id !== templateId);
-    persistTemplates(templateStorageKey, state.templates);
-    renderQuickPanel();
+    await api(`/api/placement-templates/${encodeURIComponent(templateId)}`, { method: "DELETE" });
+    await refreshTemplates();
     toast(`已删除模板：${template.name}`);
+  }
+
+  async function syncPersistentTemplates() {
+    const localTemplates = [...state.templates];
+    const remote = await api("/api/placement-templates");
+    const knownIds = new Set(remote.templates.map((template) => template.id));
+    const knownNames = new Set(remote.templates.map((template) => String(template.name).trim().toLocaleLowerCase()));
+    for (const template of localTemplates) {
+      if (knownIds.has(template.id) || knownNames.has(String(template.name).trim().toLocaleLowerCase())) continue;
+      await api("/api/placement-templates", { method: "POST", body: JSON.stringify(template) });
+    }
+    localStorage.removeItem(templateStorageKey);
+    await refreshTemplates();
+  }
+
+  async function refreshTemplates() {
+    state.templates = (await api("/api/placement-templates")).templates;
+    renderQuickPanel();
   }
 
   function addNode(initial = {}) {
@@ -160,6 +178,18 @@ export function createVisualEditor({ api, toast, timingConfig = DEFAULT_TIMING_C
     state.activeNodeId = id;
     render();
     compile();
+  }
+
+  function appendNodes(nodes, targetRow = state.globalRow) {
+    if (!Array.isArray(nodes) || !nodes.length) return [];
+    const instantiated = instantiateTemplateNodes(nodes, state.sequence, targetRow);
+    state.sequence = instantiated.sequence;
+    state.nodes.push(...instantiated.nodes);
+    state.activeNodeId = instantiated.nodes[0]?.id ?? state.activeNodeId;
+    normalizeReferences(state.nodes);
+    render();
+    compile();
+    return instantiated.nodes.map((node) => node.id);
   }
 
   function render() {
@@ -516,7 +546,7 @@ export function createVisualEditor({ api, toast, timingConfig = DEFAULT_TIMING_C
   function numberOptions(start, end, selected) { return Array.from({ length: end - start + 1 }, (_, index) => start + index).map((value) => `<option value="${value}" ${value === selected ? "selected" : ""}>${value}</option>`).join(""); }
 
   addNode();
-  return { getLanguage: () => scriptBox.value, validateCode, loadScript };
+  return { getLanguage: () => scriptBox.value, validateCode, loadScript, appendNodes, getGlobalRow: () => state.globalRow, getGlobalPosition: () => ({ row: state.globalRow, col: state.globalCol }) };
 }
 
 export function instantiateTemplateNodes(templateNodes, startSequence = 0, targetRow = null) {

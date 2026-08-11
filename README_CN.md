@@ -126,15 +126,15 @@ AIZE Suite 是一个面向开发者的《植物大战僵尸》**我是僵尸无�
 | `IZE_TOOLKIT_COMMAND` | Toolkit Native 程序路径 | `native\bin\aize_toolkit_bridge.exe` |
 | `IZE_RPZE_COMMAND` | RPZE 使用的 Python 解释器 | 配置的项目本地 Python 路径 |
 | `IZE_RPZE_ARGS` | RPZE 桥参数 JSON 数组 | `["native/rpze_bridge.py"]` |
-| `IZE_BATCH_COMMAND` | 批量验证桥命令 | 由后端决定 |
-| `IZE_BATCH_ARGS` | 批量验证桥参数 JSON 数组 | 由后端决定 |
+| `IZE_BATCH_COMMAND` | 批量验证桥命令 | 默认使用 RPZE Python 进行跳帧验证 |
+| `IZE_BATCH_ARGS` | 批量验证桥参数 JSON 数组 | `["native/rpze_bridge.py"]` |
 | `IZE_MAINTENANCE_COMMAND` | 重置场地等维护操作使用的桥 | 由后端决定 |
 
 `config/runtime.json` 中的本机路径、SQLite 数据库、日志、原生编译产物、便携运行环境和测试数据均不会提交到 Git。
 
 ## 数据库导出
 
-网页可以导出一致的单文件 SQLite 快照。导出过程使用 SQLite 在线备份 API，会包含已经提交但仍位于 WAL 中的数据，并默认移除本地执行历史。
+网页可以导出一致的单文件 SQLite 快照。导出过程使用 SQLite 在线备份 API，会包含已经提交但仍位于 WAL 中的数据和阵解候选表 `solution_candidates`，并默认移除本地执行历史。单次测试成功或多轮测试达标后会自动记录候选；仅当阵型、阵解、需求阳光和最低初始阳光四项完全一致时才去重。
 
 命令行导出方式：
 
@@ -188,4 +188,3 @@ AIZE Suite 是一个面向开发者的《植物大战僵尸》**我是僵尸无�
 - `docs/api.md`
 - `docs/toolkit-native-backend.md`
 - `docs/timing-config.md`
-- `docs/precise-digger-timing.md`

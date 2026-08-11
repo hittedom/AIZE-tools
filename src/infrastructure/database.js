@@ -35,6 +35,26 @@ export class SolutionDatabase {
         created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
         FOREIGN KEY(solution_id) REFERENCES solutions(id)
       );
+      CREATE TABLE IF NOT EXISTS placement_templates (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+        nodes_json TEXT NOT NULL,
+        execution_timeout_cs INTEGER NOT NULL,
+        variable_row INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE TABLE IF NOT EXISTS solution_candidates (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        formation_text TEXT NOT NULL,
+        script_json TEXT NOT NULL,
+        required_sun REAL NOT NULL,
+        min_initial_sun REAL NOT NULL,
+        test_type TEXT NOT NULL,
+        trials INTEGER NOT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(formation_text, script_json, required_sun, min_initial_sun)
+      );
     `);
   }
 
@@ -70,6 +90,38 @@ export class SolutionDatabase {
   recordRun(result, mode = "human", solutionId = null) {
     return this.db.prepare("INSERT INTO execution_runs(solution_id, success, mode, result_json) VALUES (?, ?, ?, ?)")
       .run(solutionId, result.success ? 1 : 0, mode, JSON.stringify(result));
+  }
+
+  recordSolutionCandidate(record) {
+    const scriptJson = JSON.stringify(record.script);
+    const result = this.db.prepare(`
+      INSERT OR IGNORE INTO solution_candidates(formation_text, script_json, required_sun, min_initial_sun, test_type, trials)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(record.formationText, scriptJson, record.requiredSun, record.minInitialSun, record.testType, record.trials);
+    const candidate = this.db.prepare(`
+      SELECT * FROM solution_candidates
+      WHERE formation_text=? AND script_json=? AND required_sun=? AND min_initial_sun=?
+    `).get(record.formationText, scriptJson, record.requiredSun, record.minInitialSun);
+    return { inserted: result.changes > 0, candidate };
+  }
+
+  listTemplates() {
+    return this.db.prepare("SELECT * FROM placement_templates ORDER BY name COLLATE NOCASE, created_at").all().map(templateRecord);
+  }
+
+  saveTemplate(record) {
+    this.db.prepare(`
+      INSERT INTO placement_templates(id, name, nodes_json, execution_timeout_cs, variable_row)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET name=excluded.name, nodes_json=excluded.nodes_json,
+        execution_timeout_cs=excluded.execution_timeout_cs, variable_row=excluded.variable_row,
+        updated_at=CURRENT_TIMESTAMP
+    `).run(record.id, record.name, JSON.stringify(record.nodes), record.executionTimeoutCs, record.variableRow ? 1 : 0);
+    return templateRecord(this.db.prepare("SELECT * FROM placement_templates WHERE id=?").get(record.id));
+  }
+
+  deleteTemplate(id) {
+    return this.db.prepare("DELETE FROM placement_templates WHERE id=?").run(id).changes > 0;
   }
 
   async exportTo(filename, { includeExecutionRuns = false } = {}) {
@@ -111,4 +163,16 @@ export class SolutionDatabase {
 
 function removeDatabaseFiles(filename) {
   for (const suffix of ["", "-wal", "-shm"]) fs.rmSync(`${filename}${suffix}`, { force: true });
+}
+
+function templateRecord(row) {
+  return {
+    id: row.id,
+    name: row.name,
+    nodes: JSON.parse(row.nodes_json),
+    executionTimeoutCs: row.execution_timeout_cs,
+    variableRow: Boolean(row.variable_row),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at
+  };
 }

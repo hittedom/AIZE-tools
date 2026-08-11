@@ -79,11 +79,18 @@ export function createServer(config = {}) {
         return json(res, 200, { ...settings, configured: true, exists: true, cancelled: false });
       }
       if (req.method === "GET" && url.pathname === "/api/language/template") return json(res, 200, service.template());
+      if (req.method === "GET" && url.pathname === "/api/placement-templates") return json(res, 200, { templates: service.listPlacementTemplates() });
+      if (req.method === "POST" && url.pathname === "/api/placement-templates") return json(res, 201, { template: service.savePlacementTemplate(await body(req)) });
+      const placementTemplateMatch = url.pathname.match(/^\/api\/placement-templates\/([^/]+)$/);
+      if (placementTemplateMatch && req.method === "PUT") return json(res, 200, { template: service.savePlacementTemplate(await body(req), decodeURIComponent(placementTemplateMatch[1])) });
+      if (placementTemplateMatch && req.method === "DELETE") return json(res, 200, service.deletePlacementTemplate(decodeURIComponent(placementTemplateMatch[1])));
       if (req.method === "POST" && url.pathname === "/api/formations/parse") return json(res, 200, service.parseFormation((await body(req)).formationText));
       if (req.method === "POST" && url.pathname === "/api/ize/calculate") return json(res, 200, await calculateIze(service.parseFormation((await body(req)).formationText).formation));
       if (req.method === "POST" && url.pathname === "/api/language/validate") return json(res, 200, service.validateLanguage((await body(req)).language));
       if (req.method === "POST" && url.pathname === "/api/solutions/query") return json(res, 200, { solution: service.query((await body(req)).formationText) });
+      if (req.method === "POST" && url.pathname === "/api/solutions/single-lane/query") return json(res, 200, await service.querySingleLane(await body(req), calculateIze));
       if (req.method === "PUT" && url.pathname === "/api/solutions/verify") return json(res, 200, await service.verify(await body(req)));
+      if (req.method === "PUT" && url.pathname === "/api/solutions/admit") return json(res, 200, service.admitVerified(await body(req)));
       if (req.method === "POST" && url.pathname === "/api/executions") return json(res, 200, await service.execute({ ...await body(req), simulator: false }));
       if (req.method === "GET" && url.pathname === "/api/game/formation") return json(res, 200, await service.extractFormation());
       if (req.method === "POST" && url.pathname === "/api/game/formation") return json(res, 200, await service.placeFormation((await body(req)).formationText));
@@ -130,8 +137,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     runtimeConfigFile: process.env.AIZE_CONFIG_FILE,
     rpcCommand: adapter === "toolkit" ? process.env.IZE_TOOLKIT_COMMAND ?? "native\\bin\\aize_toolkit_bridge.exe" : process.env.IZE_RPZE_COMMAND ?? process.env.IZE_RPC_COMMAND,
     rpcArgs: adapter === "toolkit" ? [] : process.env.IZE_RPZE_ARGS ? JSON.parse(process.env.IZE_RPZE_ARGS) : process.env.IZE_RPC_ARGS ? JSON.parse(process.env.IZE_RPC_ARGS) : ["native/rpze_bridge.py"],
-    batchRpcCommand: process.env.IZE_BATCH_COMMAND ?? (adapter === "toolkit" ? process.env.IZE_TOOLKIT_COMMAND ?? "native\\bin\\aize_toolkit_bridge.exe" : process.env.IZE_RPZE_COMMAND ?? "D:\\Code\\aize\\.python311\\python.exe"),
-    batchRpcArgs: process.env.IZE_BATCH_ARGS ? JSON.parse(process.env.IZE_BATCH_ARGS) : adapter === "toolkit" ? [] : process.env.IZE_RPZE_ARGS ? JSON.parse(process.env.IZE_RPZE_ARGS) : ["native/rpze_bridge.py"],
+    batchRpcCommand: process.env.IZE_BATCH_COMMAND ?? process.env.IZE_RPZE_COMMAND ?? process.env.AIZE_PYTHON ?? path.join(root, ".python311", "python.exe"),
+    batchRpcArgs: process.env.IZE_BATCH_ARGS ? JSON.parse(process.env.IZE_BATCH_ARGS) : process.env.IZE_RPZE_ARGS ? JSON.parse(process.env.IZE_RPZE_ARGS) : ["native/rpze_bridge.py"],
     maintenanceRpcCommand: process.env.IZE_MAINTENANCE_COMMAND ?? (adapter === "toolkit" ? process.env.IZE_TOOLKIT_COMMAND ?? "native\\bin\\aize_toolkit_bridge.exe" : process.env.IZE_RPZE_COMMAND ?? "D:\\Code\\aize\\.python311\\python.exe"),
     maintenanceRpcArgs: process.env.IZE_MAINTENANCE_ARGS ? JSON.parse(process.env.IZE_MAINTENANCE_ARGS) : adapter === "toolkit" ? [] : process.env.IZE_RPZE_ARGS ? JSON.parse(process.env.IZE_RPZE_ARGS) : ["native/rpze_bridge.py"]
   })

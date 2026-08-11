@@ -40,7 +40,12 @@ Copy-Item -LiteralPath (Join-Path $RepoRoot "packaging\app\Stop-AIZE.bat") -Dest
 Copy-Item -LiteralPath (Join-Path $RepoRoot "packaging\app\Run-AIZE-Server.bat") -Destination (Join-Path $AppRoot "Run-AIZE-Server.bat")
 Copy-Item -LiteralPath (Join-Path $RepoRoot "packaging\Install-AIZE.bat") -Destination (Join-Path $ReleaseRoot "Install-AIZE.bat")
 Copy-Item -LiteralPath (Join-Path $RepoRoot "packaging\README.md") -Destination (Join-Path $ReleaseRoot "README.md")
-Copy-Item -LiteralPath (Join-Path $RepoRoot "docs") -Destination (Join-Path $ReleaseRoot "docs") -Recurse -Force
+$PublicDocs = @("api.md", "design.md", "timing-config.md", "toolkit-native-backend.md")
+$ReleaseDocs = Join-Path $ReleaseRoot "docs"
+New-Item -ItemType Directory -Force -Path $ReleaseDocs | Out-Null
+foreach ($document in $PublicDocs) {
+  Copy-Item -LiteralPath (Join-Path $RepoRoot "docs\$document") -Destination (Join-Path $ReleaseDocs $document)
+}
 $manualPdf = Get-ChildItem -LiteralPath $BuildRoot -File -Filter "AIVZ-v0.0.1-*.pdf" | Select-Object -First 1
 if (-not $manualPdf) { throw "Missing AIVZ v0.0.1 user manual PDF in $BuildRoot" }
 Copy-Item -LiteralPath $manualPdf.FullName -Destination (Join-Path $ReleaseRoot $manualPdf.Name)

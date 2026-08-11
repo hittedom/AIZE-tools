@@ -12,7 +12,8 @@
     "check": "node --check src/server.js && node --check public/app.js",
     "demo": "node src/cli.js execute examples/demo-formation.txt examples/demo-script.json",
     "test:continuous": "node scripts/continuous-rush.mjs",
-    "ingest:single-lane": "node scripts/single-lane-ingest.mjs"
+    "ingest:single-lane": "node scripts/single-lane-ingest.mjs",
+    "ingest:qkzdp": "node scripts/qkzdp-ingest.mjs"
   },
   "engines": { "node": ">=24.0.0" }
 }

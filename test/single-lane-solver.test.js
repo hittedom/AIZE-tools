@@ -78,3 +78,18 @@ test("bungee candidates target occupied plant columns", () => {
   const ids = candidates.filter((item) => item.id.startsWith("bungee-imp")).map((item) => item.id);
   assert.deepEqual(ids, ["bungee-imp-c1", "bungee-imp-c3", "bungee-imp-c5"]);
 });
+
+test("single-lane candidates stop when all placed zombies are dead", () => {
+  const candidate = generateSingleLaneCandidates(null).find((item) => item.id === "double-imp");
+  const script = buildCandidateScript(candidate, ["h", "0", "0", "0", "0"]);
+  assert.deepEqual(script.nodes.wait_goal.actions[0].until, {
+    kind: "any",
+    conditions: [
+      { kind: "goal.reached" },
+      { kind: "all", conditions: [
+        { kind: "zombie.dead", id: "double-imp_z1" },
+        { kind: "zombie.dead", id: "double-imp_z2" }
+      ] }
+    ]
+  });
+});

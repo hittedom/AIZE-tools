@@ -180,7 +180,7 @@ class RpzeBackend:
             board.sun_num = int(formation["initialSun"])
             controller.skip_frames()
             self.start_game_time = board.game_time
-        return {"ok": True}
+        return {"ok": True, "pid": self.controller.pid}
 
     def attach(self, formation: dict[str, Any]) -> dict[str, Any]:
         self.formation = formation
@@ -388,6 +388,17 @@ class RpzeBackend:
             close_by_pids((self.controller.pid,))
         return {"ok": True}
 
+    def detach(self) -> dict[str, Any]:
+        pid = self.controller.pid
+        if self.persistent_jump_context is not None:
+            try:
+                self.persistent_jump_context.__exit__(None, None, None)
+            finally:
+                self.persistent_jump_context = None
+        self.controller.end()
+        self.owns_process = False
+        return {"ok": True, "pid": pid}
+
 
 def main() -> None:
     backend: RpzeBackend | None = None
@@ -408,6 +419,7 @@ def main() -> None:
                         "step": lambda: backend.step(params["cs"]), "stepSnapshot": lambda: backend.step_snapshot(params["cs"]), "snapshot": backend.snapshot,
                         "advanceRound": backend.advance_round,
                         "extractFormation": backend.extract_formation, "close": backend.close,
+                        "detach": backend.detach,
                         "autoCollectStatus": backend.auto_collect_status,
                         "setAutoCollect": lambda: backend.set_auto_collect(bool(params["enabled"])),
                         "gameSpeedStatus": backend.game_speed_status,

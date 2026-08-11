@@ -126,15 +126,15 @@ The current-game, maintenance, and batch bridges can be configured independently
 | `IZE_TOOLKIT_COMMAND` | Toolkit Native executable | `native\bin\aize_toolkit_bridge.exe` |
 | `IZE_RPZE_COMMAND` | Python executable used for RPZE | Project-local Python path when configured |
 | `IZE_RPZE_ARGS` | JSON array of RPZE bridge arguments | `["native/rpze_bridge.py"]` |
-| `IZE_BATCH_COMMAND` | Batch verification bridge command | Backend-dependent |
-| `IZE_BATCH_ARGS` | JSON array of batch bridge arguments | Backend-dependent |
+| `IZE_BATCH_COMMAND` | Batch verification bridge command | RPZE Python command for jump-frame verification |
+| `IZE_BATCH_ARGS` | JSON array of batch bridge arguments | `["native/rpze_bridge.py"]` |
 | `IZE_MAINTENANCE_COMMAND` | Field-reset/maintenance bridge command | Backend-dependent |
 
 Local machine paths in `config/runtime.json`, SQLite databases, logs, generated binaries, portable runtimes, and test artifacts are excluded from Git.
 
 ## Database export
 
-The web UI can export a consistent single-file SQLite snapshot. The export uses SQLite's online backup API, includes committed WAL data, and omits local execution history.
+The web UI can export a consistent single-file SQLite snapshot. The export uses SQLite's online backup API, includes committed WAL data and the `solution_candidates` table, and omits local execution history. Successful single executions and accepted multi-trial verifications are recorded as candidates; only records with identical formation, script, required sun, and minimum initial sun are deduplicated.
 
 The same operation is available from the CLI:
 
@@ -188,4 +188,3 @@ Start with:
 - `docs/api.md`
 - `docs/toolkit-native-backend.md`
 - `docs/timing-config.md`
-- `docs/precise-digger-timing.md`

@@ -1,6 +1,7 @@
 import { createFormationUi } from "./formation-ui.js?v=20260808-7";
-import { createVisualEditor } from "./visual-editor.js?v=20260808-10";
+import { createVisualEditor } from "./visual-editor.js?v=20260810-2";
 import { createIzeCalculatorUi } from "./ize-calculator-ui.js?v=20260808-7";
+import { createSingleLaneQueryUi } from "./single-lane-query-ui.js?v=20260810-1";
 
 const $ = (selector) => document.querySelector(selector);
 $("#simulator").checked = false;
@@ -60,7 +61,15 @@ async function loadTimingConfig() {
   return api(`/config/timing.json?time=${Date.now()}`, { cache: "no-store" });
 }
 const timingConfig = await loadTimingConfig();
-const visualEditor = createVisualEditor({ api, toast, timingConfig, reloadTimingConfig: loadTimingConfig });
+let singleLaneQueryUi;
+const visualEditor = createVisualEditor({ api, toast, timingConfig, reloadTimingConfig: loadTimingConfig, onQuerySingleLane: (row) => singleLaneQueryUi.open(row) });
+singleLaneQueryUi = createSingleLaneQueryUi({ api, toast, formationUi, visualEditor });
+const verifyNoStoreButton = document.createElement("button");
+verifyNoStoreButton.id = "verify-no-store";
+verifyNoStoreButton.className = "secondary";
+verifyNoStoreButton.hidden = true;
+verifyNoStoreButton.textContent = "\u5355\u7834\u9a8c\u8bc1\u4e0d\u5165\u5e93";
+document.querySelector("#verify").before(verifyNoStoreButton);
 const workspaceModeKey = "aize:workspace-mode";
 const workspaceModeSelect = $("#workspace-mode");
 const storedWorkspaceMode = localStorage.getItem(workspaceModeKey);
@@ -185,6 +194,7 @@ workspaceModeSelect.addEventListener("change", async () => {
 function renderWorkspaceMode() {
   const rushing = workspaceModeSelect.value === "rush";
   const singleLane = workspaceModeSelect.value === "single-lane";
+  verifyNoStoreButton.hidden = !singleLane;
   $("#run").textContent = rushing ? "执行当前关卡" : singleLane ? "单破测试一次" : "执行一次";
   $("#verify").textContent = singleLane ? "单破验证并入库" : "批量验证并择优入库";
   $("#run").title = rushing ? "不重置植物、僵尸、脑子和阳光，直接在当前场地执行阵解" : singleLane ? "使用第一路单行阵型、第一路脑子和输入阳光执行一次" : "按输入阵型和阳光重置场地后执行";
@@ -225,9 +235,10 @@ $("#set-sun").addEventListener("click", async () => {
 });
 
 $("#run").addEventListener("click", () => run(false));
-$("#verify").addEventListener("click", () => run(true));
+$("#verify").addEventListener("click", () => run(true, true));
+verifyNoStoreButton.addEventListener("click", () => run(true, false));
 
-async function run(verify) {
+async function run(verify, store = true) {
   const rushExecution = !verify && workspaceModeSelect.value === "rush";
   const rushMode = workspaceModeSelect.value === "rush";
   if (rushMode) {
@@ -248,6 +259,7 @@ async function run(verify) {
         formationText: formationUi.getFormationText(),
         language: visualEditor.getLanguage(),
         trials: Number($("#trials").value),
+        store: verify ? store : undefined,
         simulator: verify && $("#simulator").checked,
         mode: rushExecution ? "rush" : workspaceModeSelect.value === "single-lane" ? "single-lane" : "human",
         resetField: !rushExecution

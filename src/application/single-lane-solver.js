@@ -26,7 +26,7 @@ export function generateSingleLaneCandidates(calculation, options = {}) {
     && candidate.cost < upperCostExclusive
     && (!candidate.calculatorStrategy || verdicts.get(candidate.calculatorStrategy) !== -1));
   const hints = calculatorHints(calculation);
-  return candidates.sort((left, right) => left.cost - right.cost
+  return candidates.map((candidate) => ({ ...candidate, source: verdicts.get(candidate.calculatorStrategy) === 1 || hints.has(candidate.hint) ? "calculator" : "template" })).sort((left, right) => left.cost - right.cost
     || Number(hints.has(right.hint)) - Number(hints.has(left.hint))
     || left.order - right.order
     || left.id.localeCompare(right.id));
@@ -70,8 +70,30 @@ export function buildCandidateScript(candidate, row, options = {}) {
   const executionTimeoutCs = options.executionTimeoutCs ?? 60000;
   const pollCs = options.pollCs ?? 20;
   const meta = { solver: "single-lane-ingest-v1", candidateId: candidate.id, cost: candidate.cost, executionTimeoutCs };
+  if (candidate.mode === "timed-sequential") return buildTimedSequentialScript(candidate, meta, executionTimeoutCs, pollCs);
   if (candidate.mode === "digger-clear") return buildDiggerClearScript(candidate, row, meta, executionTimeoutCs, pollCs);
   return buildSpawnScript(candidate, meta, executionTimeoutCs, pollCs);
+}
+
+function buildTimedSequentialScript(candidate, meta, executionTimeoutCs, pollCs) {
+  const zombies = candidate.zombies.map((zombie, index) => ({ ...zombie, id: `${candidate.id}_z${index + 1}` }));
+  const delays = candidate.delaysCs ?? [];
+  const nodes = {};
+  let elapsedCs = 0;
+  zombies.forEach((zombie, index) => {
+    const spawnName = `spawn_${index + 1}`;
+    const waitName = `wait_${index + 1}`;
+    nodes[spawnName] = { actions: [{ op: "spawn", zombies: [zombie] }], transition: { type: "goto", target: index === zombies.length - 1 ? "wait_goal" : waitName } };
+    if (index < zombies.length - 1) {
+      elapsedCs += Math.max(0, Number(delays[index] ?? 0));
+      const ready = { kind: "time.gte", value: elapsedCs };
+      nodes[waitName] = {
+        actions: [{ op: "wait", until: ready, timeoutCs: executionTimeoutCs, pollCs }],
+        transition: { type: "branch", condition: ready, then: `spawn_${index + 2}`, else: "failure" }
+      };
+    }
+  });
+  return { version: 1, entry: "spawn_1", meta, nodes: { ...nodes, ...goalNodes(executionTimeoutCs, pollCs, zombies.map((zombie) => zombie.id)) } };
 }
 
 function candidateCatalog(row = []) {
@@ -163,7 +185,7 @@ function buildSpawnScript(candidate, meta, executionTimeoutCs, pollCs) {
     meta,
     nodes: {
       spawn: { actions: [{ op: "spawn", zombies }], transition: { type: "goto", target: "wait_goal" } },
-      ...goalNodes(executionTimeoutCs, pollCs)
+      ...goalNodes(executionTimeoutCs, pollCs, zombies.map((zombie) => zombie.id))
     }
   };
 }
@@ -182,7 +204,7 @@ function buildSequentialScript(candidate, zombies, meta, executionTimeoutCs, pol
       };
     }
   });
-  return { version: 1, entry: "spawn_1", meta, nodes: { ...nodes, ...goalNodes(executionTimeoutCs, pollCs) } };
+  return { version: 1, entry: "spawn_1", meta, nodes: { ...nodes, ...goalNodes(executionTimeoutCs, pollCs, zombies.map((zombie) => zombie.id)) } };
 }
 
 function buildDiggerClearScript(candidate, row, meta, executionTimeoutCs, pollCs) {
@@ -203,16 +225,21 @@ function buildDiggerClearScript(candidate, row, meta, executionTimeoutCs, pollCs
         transition: { type: "branch", condition: cleared, then: "spawn_imp", else: "failure" }
       },
       spawn_imp: { actions: [{ op: "spawn", zombies: [{ ...candidate.zombies[1], id: impId }] }], transition: { type: "goto", target: "wait_goal" } },
-      ...goalNodes(executionTimeoutCs, pollCs)
+      ...goalNodes(executionTimeoutCs, pollCs, [diggerId, impId])
     }
   };
 }
 
-function goalNodes(executionTimeoutCs, pollCs) {
+function goalNodes(executionTimeoutCs, pollCs, zombieIds = []) {
+  const goal = { kind: "goal.reached" };
+  const exhausted = zombieIds.length === 1
+    ? { kind: "zombie.dead", id: zombieIds[0] }
+    : { kind: "all", conditions: zombieIds.map((id) => ({ kind: "zombie.dead", id })) };
+  const finished = zombieIds.length ? { kind: "any", conditions: [goal, exhausted] } : goal;
   return {
     wait_goal: {
-      actions: [{ op: "wait", until: { kind: "goal.reached" }, timeoutCs: executionTimeoutCs, pollCs }],
-      transition: { type: "branch", condition: { kind: "goal.reached" }, then: "success", else: "failure" }
+      actions: [{ op: "wait", until: finished, timeoutCs: executionTimeoutCs, pollCs }],
+      transition: { type: "branch", condition: goal, then: "success", else: "failure" }
     },
     success: { actions: [], transition: { type: "finish", result: "success" } },
     failure: { actions: [], transition: { type: "finish", result: "failure", reason: "Single-lane candidate did not reach the brain" } }

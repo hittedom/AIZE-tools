@@ -40,6 +40,47 @@ test("formal verification replaces a lower-trial record", () => {
   fs.rmSync(`${filename}-wal`, { force: true });
 });
 
+test("placement templates persist in SQLite and support CRUD", () => {
+  const dir = path.resolve(".test-data"); fs.mkdirSync(dir, { recursive: true });
+  const filename = path.join(dir, `db-templates-${process.pid}-${Date.now()}.sqlite`);
+  const database = new SolutionDatabase(filename);
+  const created = database.saveTemplate({
+    id: "template-1", name: "Mine Imp", nodes: [{ id: "n1", zombieType: "digger", row: 1, col: 6 }],
+    executionTimeoutCs: 60000, variableRow: true
+  });
+  assert.equal(created.name, "Mine Imp");
+  assert.equal(database.listTemplates()[0].variableRow, true);
+  database.saveTemplate({ ...created, name: "Mine Imp Updated", nodes: [...created.nodes, { id: "n2", zombieType: "imp", row: 1, col: 6 }] });
+  assert.equal(database.listTemplates()[0].nodes.length, 2);
+  assert.equal(database.deleteTemplate("template-1"), true);
+  assert.deepEqual(database.listTemplates(), []);
+  database.close();
+  for (const suffix of ["", "-shm", "-wal"]) fs.rmSync(`${filename}${suffix}`, { force: true });
+});
+
+test("solution candidates deduplicate only when all four solution fields match", () => {
+  const dir = path.resolve(".test-data"); fs.mkdirSync(dir, { recursive: true });
+  const filename = path.join(dir, `db-candidates-${process.pid}-${Date.now()}.sqlite`);
+  const database = new SolutionDatabase(filename);
+  const record = {
+    formationText: "1\n150\nh h h h h\n0 0 0 0 0\n0 0 0 0 0\n0 0 0 0 0\n0 0 0 0 0",
+    script: { version: 1, entry: "success", nodes: {} }, requiredSun: 50, minInitialSun: 50,
+    testType: "single", trials: 1
+  };
+  const first = database.recordSolutionCandidate(record);
+  const duplicate = database.recordSolutionCandidate({ ...record, testType: "batch", trials: 200 });
+  const distinct = database.recordSolutionCandidate({ ...record, requiredSun: 51 });
+  assert.equal(first.inserted, true);
+  assert.equal(duplicate.inserted, false);
+  assert.equal(distinct.inserted, true);
+  assert.equal(database.db.prepare("SELECT COUNT(*) AS count FROM solution_candidates").get().count, 2);
+  assert.equal(first.candidate.required_sun, 50);
+  assert.equal(first.candidate.min_initial_sun, 50);
+  assert.deepEqual(JSON.parse(first.candidate.script_json), record.script);
+  database.close();
+  for (const suffix of ["", "-shm", "-wal"]) fs.rmSync(`${filename}${suffix}`, { force: true });
+});
+
 test("database export includes WAL data and omits execution history by default", async () => {
   const dir = path.resolve(".test-data"); fs.mkdirSync(dir, { recursive: true });
   const filename = path.join(dir, `db-export-source-${process.pid}-${Date.now()}.sqlite`);
@@ -51,6 +92,7 @@ test("database export includes WAL data and omits execution history by default",
     successRate: 1, avgDurationCs: 100, trials: 200
   });
   database.recordRun({ success: true });
+  database.saveTemplate({ id: "exported-template", name: "Exported", nodes: [{ id: "n1", zombieType: "imp", row: 1, col: 6 }], executionTimeoutCs: 60000, variableRow: false });
   const summary = await database.exportTo(exportedFilename);
   assert.equal(summary.solutions, 1);
   assert.equal(summary.executionRuns, 0);
@@ -58,6 +100,7 @@ test("database export includes WAL data and omits execution history by default",
   const exported = new DatabaseSync(exportedFilename, { readOnly: true });
   assert.equal(exported.prepare("SELECT COUNT(*) AS count FROM solutions").get().count, 1);
   assert.equal(exported.prepare("SELECT COUNT(*) AS count FROM execution_runs").get().count, 0);
+  assert.equal(exported.prepare("SELECT COUNT(*) AS count FROM placement_templates").get().count, 1);
   exported.close();
   database.close();
   for (const target of [filename, exportedFilename]) for (const suffix of ["", "-shm", "-wal"]) fs.rmSync(`${target}${suffix}`, { force: true });
