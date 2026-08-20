@@ -215,7 +215,14 @@ private:
     bool unsafe_ = false;
 
     static DWORD find_pid() {
-        if (const char* configured = std::getenv("PVZ_PID")) return static_cast<DWORD>(std::stoul(configured));
+        const bool batch_mode = [] {
+            const char* mode = std::getenv("AIZE_RPZE_MODE");
+            return mode && std::string(mode) == "test";
+        }();
+        const DWORD configured_pid = [] {
+            const char* configured = std::getenv("PVZ_PID");
+            return configured ? static_cast<DWORD>(std::stoul(configured)) : 0;
+        }();
         ScopedHandle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
         if (!snapshot) throw windows_error("CreateToolhelp32Snapshot");
         PROCESSENTRY32W entry{};
@@ -227,13 +234,28 @@ private:
             } while (Process32NextW(snapshot.value, &entry));
         }
         if (matches.empty()) throw std::runtime_error("No running PlantsVsZombies.exe process was found");
-        if (matches.size() != 1) {
+        DWORD selected = configured_pid;
+        if (selected && std::find(matches.begin(), matches.end(), selected) == matches.end()) {
+            throw std::runtime_error("The configured PVZ_PID does not identify a running PlantsVsZombies.exe process");
+        }
+        if (!selected && matches.size() != 1) {
             std::vector<DWORD> visible_matches;
             std::copy_if(matches.begin(), matches.end(), std::back_inserter(visible_matches), has_visible_window);
-            if (visible_matches.size() == 1) return visible_matches.front();
-            throw std::runtime_error("Multiple PlantsVsZombies.exe processes were found; set PVZ_PID explicitly");
+            if (visible_matches.size() == 1) selected = visible_matches.front();
+            else if (!batch_mode) selected = *std::max_element(matches.begin(), matches.end());
+            if (!selected) throw std::runtime_error("Multiple PlantsVsZombies.exe processes were found; set PVZ_PID explicitly");
         }
-        return matches.front();
+        if (!selected) selected = matches.front();
+        if (!batch_mode) {
+            for (const auto pid : matches) {
+                if (pid == selected) continue;
+                ScopedHandle process(OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid));
+                if (!process) throw windows_error("OpenProcess to close extra PVZ PID " + std::to_string(pid));
+                if (!TerminateProcess(process.value, 0)) throw windows_error("TerminateProcess for extra PVZ PID " + std::to_string(pid));
+                WaitForSingleObject(process.value, 3000);
+            }
+        }
+        return selected;
     }
 
     void attach(DWORD pid) {
@@ -281,6 +303,21 @@ const std::unordered_map<std::string, ZombieInfo> kZombieTypes = {
     {"dancer", {0x08, 350}}, {"dancing", {0x08, 350}}, {"ww", {0x08, 350}}, {"mj", {0x08, 350}}
 };
 
+std::string zombie_name(int type) {
+    switch (type) {
+        case 0x18: return "imp";
+        case 0x02: return "cone";
+        case 0x03: return "pole";
+        case 0x04: return "bucket";
+        case 0x14: return "bungee";
+        case 0x11: return "digger";
+        case 0x15: return "ladder";
+        case 0x07: return "football";
+        case 0x08: return "dancer";
+        default: return "unknown";
+    }
+}
+
 class ToolkitBackend {
 public:
     json status() {
@@ -289,15 +326,7 @@ public:
 
     json start(const json& formation) {
         session_.require_ize();
-        formation_ = formation;
-        zombie_refs_.clear();
-        reset_level();
-        clear_zombies();
-        clear_plants();
-        place_formation(formation);
-        session_.write<int32_t>(session_.board() + 0x5560, formation.at("initialSun").get<int>());
-        verify_formation(formation);
-        start_game_time_ = game_time();
+        rebuild_current_field(formation);
         return {{"ok", true}, {"pid", session_.pid()}};
     }
 
@@ -310,7 +339,10 @@ public:
     }
 
     json reset_field(const json& formation) {
-        return start(formation);
+        session_.require_ize();
+        rebuild_current_field(formation);
+        const auto brains = brain_rows();
+        return {{"ok", true}, {"pid", session_.pid()}, {"sun", formation.at("initialSun")}, {"brainRows", std::vector<int>(brains.begin(), brains.end())}};
     }
 
     json place_plants(const json& formation) {
@@ -382,13 +414,26 @@ public:
             });
         }
         json zombies = json::array();
+        std::set<uint32_t> executor_objects;
         for (const auto& item : zombie_refs_) {
+            const uint32_t object_key = (static_cast<uint32_t>(item.second.object.rank) << 16) | item.second.object.index;
+            executor_objects.insert(object_key);
             const auto zombie = read_zombie(item.second.object);
             if (!zombie) {
-                zombies.push_back({{"id", item.first}, {"row", 0}, {"x", -1}, {"hp", 0}, {"alive", false}, {"hasMetal", false}, {"poleLanded", false}, {"memoryAddress", 0}, {"spawnedAtCs", item.second.spawned_at}});
+                zombies.push_back({{"id", item.first}, {"source", "executor"}, {"type", "unknown"}, {"row", 0}, {"x", -1}, {"hp", 0}, {"alive", false}, {"hasMetal", false}, {"poleLanded", false}, {"memoryAddress", 0}, {"spawnedAtCs", item.second.spawned_at}});
             } else {
-                zombies.push_back({{"id", item.first}, {"row", zombie->row}, {"x", zombie->x}, {"hp", zombie->hp}, {"alive", zombie->alive}, {"hasMetal", zombie->has_metal}, {"poleLanded", zombie->pole_landed}, {"memoryAddress", zombie->memory_address}, {"spawnedAtCs", item.second.spawned_at}});
+                zombies.push_back({{"id", item.first}, {"source", "executor"}, {"type", zombie_name(zombie->type)}, {"row", zombie->row}, {"x", zombie->x}, {"hp", zombie->hp}, {"alive", zombie->alive}, {"hasMetal", zombie->has_metal}, {"poleLanded", zombie->pole_landed}, {"memoryAddress", zombie->memory_address}, {"spawnedAtCs", item.second.spawned_at}});
             }
+        }
+        for (const auto& zombie : read_all_zombies()) {
+            const uint32_t object_key = (static_cast<uint32_t>(zombie.object.rank) << 16) | zombie.object.index;
+            if (executor_objects.count(object_key)) continue;
+            zombies.push_back({
+                {"id", "external_" + std::to_string(zombie.object.rank) + "_" + std::to_string(zombie.object.index)},
+                {"source", "external"}, {"type", zombie_name(zombie.type)}, {"row", zombie.row}, {"x", zombie.x},
+                {"hp", zombie.hp}, {"alive", zombie.alive}, {"hasMetal", zombie.has_metal}, {"poleLanded", zombie.pole_landed},
+                {"memoryAddress", zombie.memory_address}, {"spawnedAtCs", game_time() - start_game_time_}
+            });
         }
         const auto brains = brain_rows();
         json completed = json::array();
@@ -494,7 +539,7 @@ private:
         uint32_t memory_address;
         std::string code;
     };
-    struct ZombieSnapshot { int row; float x; int hp; bool alive; bool has_metal; bool pole_landed; uint32_t memory_address; };
+    struct ZombieSnapshot { ObjectId object; int type; int row; float x; int hp; bool alive; bool has_metal; bool pole_landed; uint32_t memory_address; };
     ProcessSession session_;
     json formation_ = {{"targetRows", std::vector<int>{1, 2, 3, 4, 5}}};
     std::map<std::string, ZombieRef> zombie_refs_;
@@ -559,6 +604,8 @@ private:
         const int shield_type = session_.read<int32_t>(base + 0xD8);
         const bool has_metal = helm_type == 2 || helm_type == 3 || shield_type == 1 || shield_type == 3 || ((type == 17 || type == 18) && has_object);
         return ZombieSnapshot{
+            current,
+            type,
             session_.read<int32_t>(base + 0x1C) + 1,
             session_.read<float>(base + 0x2C),
             std::max(0, body) + std::max(0, armor1) + std::max(0, armor2),
@@ -567,6 +614,20 @@ private:
             type == 3 && phase == 0x0D,
             base
         };
+    }
+
+    std::vector<ZombieSnapshot> read_all_zombies() const {
+        const auto header = session_.board() + 0x90;
+        const auto data = array_data(header);
+        std::vector<ZombieSnapshot> zombies;
+        for (int index = 0; index < array_max(header); ++index) {
+            const auto base = data + static_cast<uint32_t>(index) * kZombieSize;
+            const auto object = object_id(base, kZombieSize);
+            if (!object.rank || session_.read<uint8_t>(base + 0xEC)) continue;
+            const auto zombie = read_zombie(object);
+            if (zombie && zombie->alive) zombies.push_back(*zombie);
+        }
+        return zombies;
     }
 
     std::set<int> brain_rows() const {
@@ -659,6 +720,53 @@ private:
         }
     }
 
+    void retain_target_brains(const std::vector<int>& target_rows) {
+        const std::set<int> targets(target_rows.begin(), target_rows.end());
+        const auto header = session_.board() + 0x11C;
+        const auto data = array_data(header);
+        CodeBuffer code;
+        bool any = false;
+        code.push(CodeBuffer::ESI);
+        for (int index = 0; index < array_max(header); ++index) {
+            const auto base = data + static_cast<uint32_t>(index) * kGridItemSize;
+            const auto id = object_id(base, kGridItemSize);
+            if (!id.rank || session_.read<uint8_t>(base + 0x20)) continue;
+            const int type = session_.read<int32_t>(base + 0x08);
+            const int row = session_.read<int32_t>(base + 0x14) + 1;
+            if (type == 12 && targets.count(row)) continue;
+            code.mov_imm(CodeBuffer::ESI, base);
+            code.call(kCallDeleteGridItem);
+            any = true;
+        }
+        if (any) {
+            code.pop(CodeBuffer::ESI);
+            code.ret();
+            session_.run(std::move(code), "retain-target-brains");
+            process_delete_queue();
+        }
+    }
+
+    void rebuild_current_field(const json& formation) {
+        formation_ = formation;
+        zombie_refs_.clear();
+        clear_zombies();
+        clear_plants();
+        const auto target_rows = formation.at("targetRows").get<std::vector<int>>();
+        const auto current_brains = brain_rows();
+        const bool targets_exist = std::all_of(target_rows.begin(), target_rows.end(), [&](int row) { return current_brains.count(row) != 0; });
+        if (!targets_exist) {
+            clear_grid_items();
+            process_delete_queue();
+            initialize_level();
+            clear_plants();
+        }
+        retain_target_brains(target_rows);
+        place_formation(formation);
+        session_.write<int32_t>(session_.board() + 0x5560, formation.at("initialSun").get<int>());
+        verify_reset_formation(formation);
+        start_game_time_ = game_time();
+    }
+
     void reset_level() {
         CodeBuffer code;
         code.push(CodeBuffer::EDI);
@@ -731,13 +839,7 @@ private:
 
     void place_zombie(const std::string& id, int row, int col, int type) {
         const auto header = session_.board() + 0x90;
-        const auto data = array_data(header);
-        std::set<uint32_t> existing;
-        for (int index = 0; index < array_max(header); ++index) {
-            const auto base = data + static_cast<uint32_t>(index) * kZombieSize;
-            const auto object = object_id(base, kZombieSize);
-            if (object.rank && !session_.read<uint8_t>(base + 0xEC)) existing.insert((static_cast<uint32_t>(object.rank) << 16) | object.index);
-        }
+        const int expected_index = array_next(header);
         CodeBuffer code;
         code.mov_imm(CodeBuffer::EAX, static_cast<uint32_t>(row));
         code.push_imm(static_cast<uint32_t>(col));
@@ -748,22 +850,35 @@ private:
         session_.run(std::move(code), "place-zombie");
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
         while (std::chrono::steady_clock::now() < deadline) {
-            for (int index = 0; index < array_max(header); ++index) {
-                const auto base = array_data(header) + static_cast<uint32_t>(index) * kZombieSize;
+            if (expected_index >= 0 && expected_index < array_max(header)) {
+                const auto base = array_data(header) + static_cast<uint32_t>(expected_index) * kZombieSize;
                 const auto object = object_id(base, kZombieSize);
-                const uint32_t key = (static_cast<uint32_t>(object.rank) << 16) | object.index;
-                if (object.rank && !session_.read<uint8_t>(base + 0xEC) && !existing.count(key)) {
+                if (object.rank && !session_.read<uint8_t>(base + 0xEC)
+                    && session_.read<int32_t>(base + 0x24) == type
+                    && session_.read<int32_t>(base + 0x1C) == row) {
                     zombie_refs_[id] = {object, game_time() - start_game_time_};
+                    std::cerr << "toolkit pid=" << session_.pid() << " placed-zombie id=" << id
+                              << " type=" << type << " row=" << (row + 1) << " col=" << (col + 1)
+                              << " object=" << expected_index << ':' << object.rank
+                              << " x=" << session_.read<float>(base + 0x2C) << '\n' << std::flush;
                     return;
                 }
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
-        throw std::runtime_error("Placed zombie was not found in the game DataArray");
+        throw std::runtime_error("Placed zombie was not created in the expected game DataArray slot");
     }
 
     void verify_formation(const json& formation) const {
         if (brain_rows().size() != 5) throw std::runtime_error("Formation verification failed: expected five brains");
+        if (session_.read<int32_t>(session_.board() + 0x5560) != formation.at("initialSun").get<int>()) throw std::runtime_error("Formation verification failed: sun mismatch");
+        verify_plants(formation);
+    }
+
+    void verify_reset_formation(const json& formation) const {
+        const auto expected_rows = formation.at("targetRows").get<std::vector<int>>();
+        const std::set<int> expected(expected_rows.begin(), expected_rows.end());
+        if (brain_rows() != expected) throw std::runtime_error("Formation verification failed: target brains mismatch");
         if (session_.read<int32_t>(session_.board() + 0x5560) != formation.at("initialSun").get<int>()) throw std::runtime_error("Formation verification failed: sun mismatch");
         verify_plants(formation);
     }

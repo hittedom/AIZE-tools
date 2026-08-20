@@ -9,8 +9,19 @@ export function evaluateCondition(condition, snapshot) {
     case "goal.reached": return snapshot.goalReached;
     case "board.clear": return snapshot.zombies.every((zombie) => !zombie.alive);
     case "row.completed": return (snapshot.targetRowsCompleted ?? []).includes(condition.row);
+    case "row.not_completed": return !(snapshot.targetRowsCompleted ?? []).includes(condition.row);
     default: return evaluateEntityCondition(condition, snapshot);
   }
+}
+
+export const PVZ_GRID_CELL_PX = 80;
+
+export function zombieGridToPixel(grid) {
+  return Number(grid) * PVZ_GRID_CELL_PX;
+}
+
+export function zombiePixelToGrid(pixel) {
+  return Number(pixel) / PVZ_GRID_CELL_PX;
 }
 
 function evaluateEntityCondition(condition, snapshot) {
@@ -50,6 +61,8 @@ function evaluateEntityCondition(condition, snapshot) {
     if (condition.kind === "zombie.metal.present") return Boolean(zombie?.alive) && zombie.hasMetal === true;
     if (condition.kind === "zombie.metal.removed") return Boolean(zombie?.alive) && zombie.hasMetal === false;
     if (condition.kind === "zombie.pole.landed") return Boolean(zombie?.alive) && zombie.poleLanded === true;
+    if (condition.kind === "zombie.grid.lte") return Boolean(zombie?.alive) && zombie.x <= zombieGridToPixel(condition.value);
+    if (condition.kind === "zombie.grid.gte") return Boolean(zombie?.alive) && zombie.x >= zombieGridToPixel(condition.value);
     if (condition.kind === "zombie.x.lte") return Boolean(zombie?.alive) && zombie.x <= condition.value;
     if (condition.kind === "zombie.x.gte") return Boolean(zombie?.alive) && zombie.x >= condition.value;
   }

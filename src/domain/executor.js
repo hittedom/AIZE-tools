@@ -11,7 +11,7 @@ const DEFAULT_PRECISE_DIGGER_TIMING_CS = {
   "9": { "1": 939, "2": 822, "3": 704, "4": 587, "5": 470 }
 };
 
-export async function executeScript({ formation, script: input, adapter, maxTimeCs, maxWallTimeMs, closeAdapter = true, requireGoal = true, spawnSunTimeoutCs, timingConfig = {}, advanceRoundOnSuccess = true, goalPollCs = 1, visualPollCs = 1, afterStart, initializeField = true }) {
+export async function executeScript({ formation, script: input, adapter, maxTimeCs, maxWallTimeMs, closeAdapter = true, requireGoal = true, spawnSunTimeoutCs, timingConfig = {}, advanceRoundOnSuccess = true, goalPollCs = 1, visualPollCs = 1, afterStart, initializeField = true, signal }) {
   const script = parseScript(input);
   const configuredExecutionTimeoutCs = timingConfig.executionTimeoutCs ?? 60000;
   const executionTimeoutCs = script.meta?.executionTimeoutCs ?? maxTimeCs ?? configuredExecutionTimeoutCs;
@@ -19,24 +19,111 @@ export async function executeScript({ formation, script: input, adapter, maxTime
   const started = performance.now();
   const visits = new Map();
   const trace = [];
+  const repairObservers = [];
+  const repairObservations = [];
+  const capturedExternalZombieKeys = new Set();
+  const repairGroupingWindowCs = timingConfig.repairActionGroupingWindowCs ?? 5;
+  const repairMaxGroupSize = timingConfig.repairActionMaxGroupSize ?? 3;
+  let implicitRepairObserver = null;
+  let visualRuntime = null;
+  let previousSnapshot = null;
   let current = script.entry;
   let minSun = formation.initialSun;
   let failureReason = null;
   const trackPlantTiming = createPlantTimingTracker(timingConfig);
-  const snapshotNow = async () => trackPlantTiming(await adapter.snapshot());
+  const recordRepairZombie = ({ observer, zombie, key, tracked, implicit, insertionBeforeNodeId = null }) => {
+    capturedExternalZombieKeys.add(key);
+    const member = repairActionMember(zombie, tracked.timeCs);
+    const activeGroup = repairObservations.at(-1);
+    const canJoinGroup = activeGroup?.repairNodeId === observer.node.id
+      && activeGroup.implicit === implicit
+      && tracked.timeCs - activeGroup.observedAtCs <= repairGroupingWindowCs
+      && activeGroup.action.zombies.length < repairMaxGroupSize;
+    if (canJoinGroup) {
+      activeGroup.lastObservedAtCs = tracked.timeCs;
+      activeGroup.action.zombies.push(member);
+      activeGroup.action.groupSize = activeGroup.action.zombies.length;
+      activeGroup.action.totalSunCost = repairActionGroupCost(activeGroup.action.zombies);
+      return;
+    }
+    repairObservations.push({
+      repairNodeId: observer.node.id,
+      implicit,
+      row: Number(zombie.row),
+      insertionBeforeNodeId,
+      observedAtCs: tracked.timeCs,
+      lastObservedAtCs: tracked.timeCs,
+      snapshotBefore: repairSnapshot(previousSnapshot ?? tracked, observer.node),
+      action: { op: "spawn_group", groupSize: 1, groupingWindowCs: repairGroupingWindowCs, totalSunCost: repairActionGroupCost([member]), zombies: [member] }
+    });
+  };
+  const processSnapshot = (snapshot) => {
+    const tracked = trackPlantTiming(snapshot);
+    for (const observer of repairObservers) {
+      for (const zombie of tracked.zombies ?? []) {
+        if (zombie.source !== "external" || !zombie.alive) continue;
+        const key = externalZombieKey(zombie);
+        if (observer.knownZombieKeys.has(key)) continue;
+        observer.knownZombieKeys.add(key);
+        if (Number(zombie.row) !== Number(observer.node.row)) continue;
+        if (observer.node.allowedZombieTypes?.length && !observer.node.allowedZombieTypes.includes(zombie.type)) continue;
+        recordRepairZombie({ observer, zombie, key, tracked, implicit: false });
+        trace.push({ timeCs: tracked.timeCs, repairNode: observer.node.id, externalZombie: key });
+      }
+    }
+    if (implicitRepairObserver) {
+      for (const zombie of tracked.zombies ?? []) {
+        if (zombie.source !== "external" || !zombie.alive) continue;
+        const key = externalZombieKey(zombie);
+        if (implicitRepairObserver.knownZombieKeys.has(key)) continue;
+        implicitRepairObserver.knownZombieKeys.add(key);
+        if (capturedExternalZombieKeys.has(key)) continue;
+        const insertionBeforeNodeId = firstViablePendingNodeId(visualRuntime, tracked);
+        const observer = { node: { id: `implicit:${zombie.row}:${insertionBeforeNodeId ?? "end"}`, row: zombie.row } };
+        recordRepairZombie({ observer, zombie, key, tracked, implicit: true, insertionBeforeNodeId });
+        trace.push({ timeCs: tracked.timeCs, implicitRepair: true, insertionBeforeNodeId, externalZombie: key });
+      }
+    }
+    previousSnapshot = structuredClone(tracked);
+    tracked.repairObservations = repairObservations;
+    return tracked;
+  };
+  const throwIfCancelled = () => {
+    if (signal?.aborted) throw new AppError("EXECUTION_CANCELLED", "Execution was cancelled", 409);
+  };
+  const snapshotNow = async () => {
+    throwIfCancelled();
+    const snapshot = await adapter.snapshot();
+    throwIfCancelled();
+    return processSnapshot(snapshot);
+  };
   const stepAndSnapshot = async (cs) => {
-    if (typeof adapter.stepAndSnapshot === "function") return trackPlantTiming(await adapter.stepAndSnapshot(cs));
+    throwIfCancelled();
+    if (typeof adapter.stepAndSnapshot === "function") {
+      const snapshot = await adapter.stepAndSnapshot(cs);
+      throwIfCancelled();
+      return processSnapshot(snapshot);
+    }
     await adapter.step(cs);
+    throwIfCancelled();
     return snapshotNow();
   };
 
+  throwIfCancelled();
   if (initializeField) await adapter.start(formation);
   else {
     if (typeof adapter.attach !== "function") throw new AppError("ADAPTER_ATTACH", "The selected backend cannot execute on the current field", 500);
     await adapter.attach(formation);
   }
   if (afterStart) await afterStart(adapter);
+  throwIfCancelled();
   const initialSnapshot = await snapshotNow();
+  if (script.meta?.editor === "aize-visual-v1" && Array.isArray(script.meta.visualNodes)
+    && !script.meta.visualNodes.some((node) => node.nodeMode === "repair_observe")) {
+    implicitRepairObserver = {
+      knownZombieKeys: new Set((initialSnapshot.zombies ?? []).filter((zombie) => zombie.source === "external").map(externalZombieKey))
+    };
+  }
   if (!initializeField) formation.initialSun = initialSnapshot.sun;
   minSun = initialSnapshot.sun;
   const initialTimeCs = initialSnapshot.timeCs;
@@ -56,6 +143,8 @@ export async function executeScript({ formation, script: input, adapter, maxTime
     if (script.meta?.editor === "aize-visual-v1" && Array.isArray(script.meta.visualNodes)) {
       const pending = groupVisualNodes(script.meta.visualNodes);
       const placed = new Set();
+      const placedAtCs = new Map();
+      visualRuntime = { pending, placed, placedAtCs };
       let scheduledSnapshot = null;
       while (pending.length && !failureReason) {
         const snapshot = scheduledSnapshot ?? await snapshotNow();
@@ -97,12 +186,16 @@ export async function executeScript({ formation, script: input, adapter, maxTime
           if (visualNode.nodeMode === "loop" && group.loopZombieId) continue;
           const repeatReady = visualNode.nodeMode === "loop" && group.loopSpawnCount > 0;
           const customSunReady = visualNode.sunThreshold === null || visualNode.sunThreshold === undefined || snapshot.sun >= Number(visualNode.sunThreshold);
-          const ready = (repeatReady ? customSunReady : visualNodeReady(visualNode, snapshot, placed, timingConfig)) && snapshot.sun >= requiredSun;
+          const bundleTargetPlacedAtCs = group.bundleTargetId ? placedAtCs.get(group.bundleTargetId) : null;
+          const ready = group.bundleTargetId
+            ? bundleTargetPlacedAtCs !== undefined && snapshot.sun >= requiredSun
+            : (repeatReady ? customSunReady : visualNodeReady(visualNode, snapshot, placed, timingConfig)) && snapshot.sun >= group.activationSun;
           if (!ready) {
             if (visualNode.nodeMode !== "precise_digger") group.readySinceCs = null;
             continue;
           }
-          if (visualNode.nodeMode === "precise_digger") group.readySinceCs = group.preciseMetalRemovedAtCs ?? snapshot.timeCs;
+          if (group.bundleTargetId) group.readySinceCs = bundleTargetPlacedAtCs;
+          else if (visualNode.nodeMode === "precise_digger") group.readySinceCs = group.preciseMetalRemovedAtCs ?? snapshot.timeCs;
           else group.readySinceCs ??= snapshot.timeCs;
           const placementDelayCs = group.nodes[0].placementDelayCs ?? timingConfig.defaultPlacementDelayCs ?? 0;
           if (snapshot.timeCs - group.readySinceCs < placementDelayCs) {
@@ -119,6 +212,17 @@ export async function executeScript({ formation, script: input, adapter, maxTime
         }
         const visualGroup = pending[eligibleIndex].nodes;
         const pendingGroup = pending[eligibleIndex];
+        const repairNode = visualGroup[0].nodeMode === "repair_observe" ? visualGroup[0] : null;
+        if (repairNode) {
+          repairObservers.push({
+            node: repairNode,
+            knownZombieKeys: new Set((snapshot.zombies ?? []).filter((zombie) => zombie.source === "external").map(externalZombieKey))
+          });
+          placed.add(repairNode.id);
+          pending.splice(eligibleIndex, 1);
+          trace.push({ timeCs: snapshot.timeCs, node: repairNode.id, repairObserverActivated: true });
+          continue;
+        }
         const loopNode = visualGroup[0].nodeMode === "loop" ? visualGroup[0] : null;
         const nextLoopCount = loopNode ? pendingGroup.loopSpawnCount + 1 : 0;
         const zombies = visualGroup.map((visualNode) => ({ id: loopNode ? (nextLoopCount === 1 ? `${visualNode.id}_z1` : `${visualNode.id}_loop_${nextLoopCount}`) : `${visualNode.id}_z1`, type: visualNode.zombieType, row: visualNode.row, col: visualNode.col }));
@@ -128,7 +232,10 @@ export async function executeScript({ formation, script: input, adapter, maxTime
           failureReason = spawnResult.reason ?? "Insufficient sun or invalid zombie placement";
           break;
         }
-        visualGroup.forEach((visualNode) => placed.add(visualNode.id));
+        visualGroup.forEach((visualNode) => {
+          placed.add(visualNode.id);
+          placedAtCs.set(visualNode.id, snapshot.timeCs);
+        });
         if (loopNode) {
           pendingGroup.loopSpawnCount = nextLoopCount;
           pendingGroup.loopZombieId = zombies[0].id;
@@ -139,7 +246,7 @@ export async function executeScript({ formation, script: input, adapter, maxTime
       if (failureReason) return makeResult(false, failureReason, snapshot, minSun, formation, started, trace);
       while (requireGoal && !snapshot.goalReached && !failureReason) {
         const zombies = snapshot.zombies ?? [];
-        if (placed.size && zombies.length && zombies.every((zombie) => !zombie.alive)) {
+        if (!repairObservers.length && placed.size && zombies.length && zombies.every((zombie) => !zombie.alive)) {
           failureReason = "All placed zombies died before the selected target rows were completed";
           break;
         }
@@ -151,7 +258,8 @@ export async function executeScript({ formation, script: input, adapter, maxTime
       if (failureReason) return makeResult(false, failureReason, snapshot, minSun, formation, started, trace);
       let success = !requireGoal || snapshot.goalReached;
       let advanceResult = null;
-      if (success && snapshot.goalReached && typeof adapter.advanceRound === "function") {
+      const giftPending = success && advanceRoundOnSuccess && snapshot.goalReached && isGiftRound(snapshot.endlessRound);
+      if (success && advanceRoundOnSuccess && snapshot.goalReached && !giftPending && typeof adapter.advanceRound === "function") {
         advanceResult = await adapter.advanceRound();
         if (!advanceResult.ok || advanceResult.nextRound <= advanceResult.completedRound || advanceResult.nextBoardBrains !== 5 || (advanceResult.giftDue && !advanceResult.giftClaimed)) success = false;
       }
@@ -159,7 +267,7 @@ export async function executeScript({ formation, script: input, adapter, maxTime
       if (!success && advanceResult?.giftDue && !advanceResult.giftClaimed) visualFailureReason = `Round ${advanceResult.completedRound} gift was not claimed`;
       else if (!success && advanceResult && advanceResult.nextBoardBrains !== 5) visualFailureReason = `Round ${advanceResult.nextRound} was not initialized: expected 5 brains, found ${advanceResult.nextBoardBrains ?? 0}`;
       else if (!success && advanceResult && advanceResult.nextRound <= advanceResult.completedRound) visualFailureReason = `Round did not advance: ${advanceResult.completedRound} -> ${advanceResult.nextRound}`;
-      return makeResult(success, visualFailureReason, snapshot, minSun, formation, started, trace, advanceResult);
+      return makeResult(success, visualFailureReason, snapshot, minSun, formation, started, trace, advanceResult, giftPending);
     }
     while (current) {
       const node = script.nodes[current];
@@ -225,7 +333,8 @@ export async function executeScript({ formation, script: input, adapter, maxTime
         const scriptSucceeded = node.transition.result === "success";
         let success = scriptSucceeded && (!requireGoal || snapshot.goalReached);
         let advanceResult = null;
-        if (success && advanceRoundOnSuccess && snapshot.goalReached && typeof adapter.advanceRound === "function") {
+        const giftPending = success && advanceRoundOnSuccess && snapshot.goalReached && isGiftRound(snapshot.endlessRound);
+        if (success && advanceRoundOnSuccess && snapshot.goalReached && !giftPending && typeof adapter.advanceRound === "function") {
           advanceResult = await adapter.advanceRound();
           if (!advanceResult.ok || advanceResult.nextRound <= advanceResult.completedRound || advanceResult.nextBoardBrains !== 5 || (advanceResult.giftDue && !advanceResult.giftClaimed)) {
             success = false;
@@ -235,13 +344,16 @@ export async function executeScript({ formation, script: input, adapter, maxTime
         if (!success && advanceResult?.giftDue && !advanceResult.giftClaimed) failureReason = `Round ${advanceResult.completedRound} gift was not claimed`;
         else if (!success && advanceResult && advanceResult.nextBoardBrains !== 5) failureReason = `Round ${advanceResult.nextRound} was not initialized: expected 5 brains, found ${advanceResult.nextBoardBrains ?? 0}`;
         else if (!success && advanceResult && advanceResult.nextRound <= advanceResult.completedRound) failureReason = `Round did not advance: ${advanceResult.completedRound} -> ${advanceResult.nextRound}`;
-        return makeResult(success, failureReason, snapshot, minSun, formation, started, trace, advanceResult);
+        return makeResult(success, failureReason, snapshot, minSun, formation, started, trace, advanceResult, giftPending);
       }
       if (node.transition.type === "goto") current = node.transition.target;
       if (node.transition.type === "branch") current = evaluateCondition(node.transition.condition, snapshot) ? node.transition.then : node.transition.else;
     }
     return makeResult(false, failureReason ?? "Execution graph terminated unexpectedly", await snapshotNow(), minSun, formation, started, trace);
   } catch (error) {
+    if (signal?.aborted || error?.code === "NATIVE_CANCELLED" || error?.code === "EXECUTION_CANCELLED") {
+      throw new AppError("EXECUTION_CANCELLED", "Execution was cancelled", 409);
+    }
     if (error instanceof AppError) throw error;
     const snapshot = await snapshotNow().catch(() => ({ timeCs: 0, sun: formation.initialSun, goalReached: false }));
     return makeResult(false, `Executor error: ${error.message}`, snapshot, minSun, formation, started, trace);
@@ -289,7 +401,7 @@ function visualLeafReady(condition, snapshot, placed) {
   if (condition.kind === "node_finished") return evaluateCondition({ kind: "zombie.dead", id: zombieId }, snapshot);
   if (condition.kind === "node_delay") return evaluateCondition({ kind: "zombie.spawn.elapsed.gte", id: zombieId, value: condition.value }, snapshot);
   if (condition.kind === "node_hp_lte") return evaluateCondition({ kind: "zombie.hp.lte", id: zombieId, value: condition.value }, snapshot);
-  if (condition.kind === "node_x_lte") return evaluateCondition({ kind: "zombie.x.lte", id: zombieId, value: condition.value }, snapshot);
+  if (condition.kind === "node_x_lte") return evaluateCondition({ kind: "zombie.grid.lte", id: zombieId, value: condition.value }, snapshot);
   if (condition.kind === "node_metal_present") return evaluateCondition({ kind: "zombie.metal.present", id: zombieId }, snapshot);
   if (condition.kind === "node_metal_removed") return evaluateCondition({ kind: "zombie.metal.removed", id: zombieId }, snapshot);
   if (condition.kind === "node_pole_landed") return evaluateCondition({ kind: "zombie.pole.landed", id: zombieId }, snapshot);
@@ -306,6 +418,7 @@ function visualLeafReady(condition, snapshot, placed) {
   if (condition.kind === "plant_memory_after") return evaluateCondition({ kind: "plant.memory.after", row: condition.plantRow, col: condition.plantCol, otherRow: condition.otherPlantRow, otherCol: condition.otherPlantCol }, snapshot);
   if (condition.kind === "zombie_stack") return evaluateCondition({ kind: "zombie.memory.before", id: `${condition.leftReference}_z1`, otherId: `${condition.rightReference}_z1` }, snapshot);
   if (condition.kind === "row_completed") return evaluateCondition({ kind: "row.completed", row: condition.row }, snapshot);
+  if (condition.kind === "row_not_completed") return evaluateCondition({ kind: "row.not_completed", row: condition.row }, snapshot);
   return false;
 }
 
@@ -316,11 +429,51 @@ function visualTerminationReady(condition, snapshot, placed) {
 
 function groupVisualNodes(nodes) {
   const groups = [];
+  const groupByNodeId = new Map();
+  const normalizedTargets = nodes.map((node, index) => visualBundleTarget(nodes, index));
   nodes.forEach((node, index) => {
-    if (index > 0 && node.bundleWithPrevious && !["precise_digger", "loop"].includes(node.nodeMode) && !["precise_digger", "loop"].includes(groups.at(-1)?.nodes[0]?.nodeMode)) groups.at(-1).nodes.push(node);
-    else groups.push({ nodes: [node], readySinceCs: null, preciseMetalRemovedAtCs: null, loopSpawnCount: 0, loopZombieId: null });
+    const bundleTargetId = normalizedTargets[index];
+    const immediateTargetGroup = bundleTargetId && Number(node.placementDelayCs ?? 0) === 0 ? groupByNodeId.get(bundleTargetId) : null;
+    if (immediateTargetGroup) {
+      immediateTargetGroup.nodes.push(node);
+      groupByNodeId.set(node.id, immediateTargetGroup);
+      return;
+    }
+    const group = {
+      nodes: [node], bundleTargetId, activationSun: 0, readySinceCs: null,
+      preciseMetalRemovedAtCs: null, loopSpawnCount: 0, loopZombieId: null
+    };
+    groups.push(group);
+    groupByNodeId.set(node.id, group);
   });
+  const rootCost = new Map();
+  nodes.forEach((node, index) => {
+    let rootId = node.id;
+    let targetId = normalizedTargets[index];
+    while (targetId) {
+      rootId = targetId;
+      const targetIndex = nodes.findIndex((item) => item.id === targetId);
+      targetId = targetIndex >= 0 ? normalizedTargets[targetIndex] : null;
+    }
+    rootCost.set(rootId, (rootCost.get(rootId) ?? 0) + visualGroupRequiredSun([node]));
+  });
+  for (const group of groups) {
+    group.activationSun = group.bundleTargetId ? visualGroupRequiredSun(group.nodes) : rootCost.get(group.nodes[0].id) ?? visualGroupRequiredSun(group.nodes);
+  }
   return groups;
+}
+
+function visualBundleTarget(nodes, index) {
+  const node = nodes[index];
+  if (!node || ["precise_digger", "loop", "repair_observe"].includes(node.nodeMode)) return null;
+  const previous = nodes.slice(0, index).filter((item) => !["loop", "repair_observe"].includes(item.nodeMode));
+  if (node.bundleTarget && previous.some((item) => item.id === node.bundleTarget)) return node.bundleTarget;
+  if (node.bundleWithPrevious) return previous.at(-1)?.id ?? null;
+  return null;
+}
+
+function isGiftRound(endlessRound) {
+  return Number.isInteger(endlessRound) && endlessRound > 0 && endlessRound % 3 === 0;
 }
 
 export function createPlantTimingTracker(timingConfig = {}) {
@@ -365,7 +518,7 @@ function preciseDiggerCountdownCs(placementCol, emergeCol, timingConfig = {}) {
 }
 
 function visualGroupRequiredSun(nodes) {
-  return nodes.reduce((total, visualNode) => total + zombieBatchCost([{ type: visualNode.zombieType }]), 0);
+  return nodes.reduce((total, visualNode) => total + (visualNode.nodeMode === "repair_observe" ? 0 : zombieBatchCost([{ type: visualNode.zombieType }])), 0);
 }
 
 function visualPollingStepCs(pending, configuredPollCs) {
@@ -383,7 +536,7 @@ function visualPollingStepCs(pending, configuredPollCs) {
   return pollCs;
 }
 
-function makeResult(success, failureReason, snapshot, minSun, formation, started, trace, advanceResult = null) {
+function makeResult(success, failureReason, snapshot, minSun, formation, started, trace, advanceResult = null, giftPending = false) {
   const sunflowerCount = formation.plants.flat().filter((code) => String(code).toLowerCase() === "h").length;
   const effectiveMinSun = Math.min(minSun, snapshot.sun);
   return {
@@ -398,13 +551,84 @@ function makeResult(success, failureReason, snapshot, minSun, formation, started
     endlessRound: snapshot.endlessRound ?? null,
     advancedToRound: advanceResult?.nextRound ?? null,
     advancedBoardBrains: advanceResult?.nextBoardBrains ?? null,
-    giftDue: advanceResult?.giftDue ?? false,
-    giftClaimed: advanceResult?.giftClaimed ?? true,
+    giftDue: giftPending || advanceResult?.giftDue === true,
+    giftClaimed: giftPending ? false : advanceResult?.giftClaimed ?? true,
+    autoAdvancePausedForGift: giftPending,
+    repairObservations: snapshot.repairObservations ?? [],
     trace
   };
 }
 
-export async function runTrials({ formation, script, adapterFactory, sharedAdapter = null, closeSharedAdapter = true, trials = 1000, minSuccessRate = 0.99, maxTimeCs, maxBatchWallTimeMs, reuseAdapter = false, requireGoal = true, timingConfig }) {
+function externalZombieKey(zombie) {
+  if (Number.isFinite(zombie.memoryAddress) && zombie.memoryAddress > 0) return `memory:${zombie.memoryAddress}`;
+  return `id:${zombie.id ?? `${zombie.type}:${zombie.row}:${zombie.spawnedAtCs ?? zombie.x}`}`;
+}
+
+function repairActionMember(zombie, observedAtCs) {
+  return {
+    zombieType: zombie.type ?? "unknown",
+    row: zombie.row,
+    col: zombie.col ?? null,
+    x: zombie.x,
+    memoryAddress: zombie.memoryAddress ?? null,
+    observedAtCs
+  };
+}
+
+function firstViablePendingNodeId(runtime, snapshot) {
+  if (!runtime) return null;
+  const pendingNodes = runtime.pending.flatMap((group) => group.nodes);
+  const pendingIds = new Set(pendingNodes.map((node) => node.id));
+  return pendingNodes.find((node) => node.nodeMode !== "repair_observe" && visualNodeCanStillExecute(node, snapshot, runtime.placed, pendingIds))?.id ?? null;
+}
+
+function visualNodeCanStillExecute(node, snapshot, placed, pendingIds) {
+  if (node.nodeMode === "precise_digger") {
+    if (pendingIds.has(node.precisePrevious)) return true;
+    if (!placed.has(node.precisePrevious)) return false;
+    return snapshot.zombies.some((zombie) => zombie.id === `${node.precisePrevious}_z1` && zombie.alive);
+  }
+  const rows = visualConditionModel(node).conditionRows;
+  if (!rows.length) return true;
+  return rows.some((row) => row.every((condition) => visualLeafCanStillBecomeTrue(condition, snapshot, placed, pendingIds)));
+}
+
+function visualLeafCanStillBecomeTrue(condition, snapshot, placed, pendingIds) {
+  if (visualLeafReady(condition, snapshot, placed)) return true;
+  const referenceKinds = new Set(["node_placed", "node_finished", "node_delay", "node_hp_lte", "node_x_lte", "node_metal_present", "node_metal_removed", "node_pole_landed"]);
+  if (referenceKinds.has(condition.kind)) {
+    if (pendingIds.has(condition.reference)) return true;
+    if (!placed.has(condition.reference)) return false;
+    const zombie = snapshot.zombies.find((item) => item.id === `${condition.reference}_z1`);
+    if (condition.kind === "node_finished") return true;
+    return Boolean(zombie?.alive);
+  }
+  if (["plant_alive", "plant_hp_lte", "plant_ize_sun_remaining_lte", "plant_ize_sun_remaining_gte", "plant_magnet_sucking", "plant_magnet_countdown_lte", "plant_attack_slowest", "plant_stack", "plant_memory_before", "plant_memory_after"].includes(condition.kind)) {
+    return snapshot.plants.some((plant) => plant.alive && Number(plant.row) === Number(condition.plantRow) && Number(plant.col) === Number(condition.plantCol));
+  }
+  return true;
+}
+
+function repairActionGroupCost(zombies) {
+  try {
+    return zombieBatchCost(zombies.map((zombie) => ({ type: zombie.zombieType })));
+  } catch {
+    return null;
+  }
+}
+
+function repairSnapshot(snapshot, node) {
+  const targetRow = Number(node.row);
+  return {
+    timeCs: snapshot.timeCs,
+    sun: snapshot.sun,
+    targetRowsCompleted: snapshot.targetRowsCompleted ?? [],
+    plants: (snapshot.plants ?? []).filter((plant) => Number(plant.row) === targetRow),
+    zombies: (snapshot.zombies ?? []).filter((zombie) => Number(zombie.row) === targetRow || (zombie.type === "dancer" && Math.abs(Number(zombie.row) - targetRow) <= 1))
+  };
+}
+
+export async function runTrials({ formation, script, adapterFactory, sharedAdapter = null, closeSharedAdapter = true, trials = 1000, minSuccessRate = 0.99, maxTimeCs, maxBatchWallTimeMs, reuseAdapter = false, requireGoal = true, timingConfig, runAllTrials = false }) {
   if (!Number.isInteger(trials) || trials < 1 || trials > 1000) throw new AppError("TRIALS", "Trials must be between 1 and 1000");
   if (!Number.isFinite(minSuccessRate) || minSuccessRate < 0 || minSuccessRate > 1) throw new AppError("SUCCESS_RATE", "minSuccessRate must be between 0 and 1");
   const results = [];
@@ -418,7 +642,7 @@ export async function runTrials({ formation, script, adapterFactory, sharedAdapt
       if (Number.isFinite(maxBatchWallTimeMs) && elapsedMs >= maxBatchWallTimeMs) throw new AppError("TRIAL_BATCH_TIMEOUT", `Trial batch exceeded ${maxBatchWallTimeMs}ms`, 408);
       const remainingMs = Number.isFinite(maxBatchWallTimeMs) ? Math.max(1, maxBatchWallTimeMs - elapsedMs) : undefined;
       results.push(await executeScript({ formation, script, adapter: activeSharedAdapter ?? adapterFactory(index), maxTimeCs, maxWallTimeMs: remainingMs, closeAdapter: !activeSharedAdapter, requireGoal, timingConfig, advanceRoundOnSuccess: false, goalPollCs: 20, visualPollCs: 20 }));
-      if (results.filter((item) => !item.success).length > maxFailures) break;
+      if (!runAllTrials && results.filter((item) => !item.success).length > maxFailures) break;
     }
   } finally {
     if (activeSharedAdapter && (ownsSharedAdapter || closeSharedAdapter)) await activeSharedAdapter.close();
@@ -433,6 +657,7 @@ export async function runTrials({ formation, script, adapterFactory, sharedAdapt
     successes: successes.length,
     successRate,
     accepted: completedTrials === trials && successRate >= minSuccessRate,
+    ranAllTrials: completedTrials === trials,
     minSuccessRate,
     avgSunSpent: mean(successes, "sunSpent"),
     avgDurationCs: mean(successes, "durationCs"),

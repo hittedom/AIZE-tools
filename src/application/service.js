@@ -17,6 +17,8 @@ export class AizeService {
     this.maintenanceAdapter = null;
     this.batchAdapter = null;
     this.batchQueue = Promise.resolve();
+    this.resetQueue = Promise.resolve();
+    this.activeExecution = null;
     this.desiredAutoCollect = config.defaultAutoCollect ?? true;
     this.desiredGameSpeed = config.defaultGameSpeed ?? 1;
   }
@@ -95,46 +97,80 @@ export class AizeService {
     return this.maintenanceAdapter;
   }
 
-  async execute({ formationText, language, mode = "human", simulator = false, resetField = true }) {
+  async execute({ formationText, language, mode = "human", simulator = false, resetField = true, autoAdvance = true }) {
+    if (this.activeExecution) throw new AppError("EXECUTION_BUSY", "An execution is already running", 409);
     if (typeof resetField !== "boolean") throw new AppError("EXECUTION_RESET_FIELD", "resetField must be boolean", 400);
+    if (typeof autoAdvance !== "boolean") throw new AppError("EXECUTION_AUTO_ADVANCE", "autoAdvance must be boolean", 400);
     if (!resetField && simulator) throw new AppError("EXECUTION_CURRENT_FIELD", "Current-field execution requires a native game backend", 400);
     const formation = parseFormation(formationText);
+    const rushMode = mode === "rush";
+    const executionFormation = rushMode ? { ...formation, targetRows: [1, 2, 3, 4, 5] } : formation;
     const nativeCurrent = !simulator && ["toolkit", "rpze", "rpc"].includes(this.config.adapter);
     const parsedScript = parseScript(language);
-    const run = (adapter) => executeScript({
-      formation,
+    const activeExecution = { controller: new AbortController(), adapter: null, promise: null };
+    const run = (adapter) => {
+      activeExecution.adapter = adapter;
+      return executeScript({
+      formation: executionFormation,
       script: parsedScript,
       adapter,
       closeAdapter: false,
       requireGoal: true,
-      advanceRoundOnSuccess: !resetField || mode === "single-lane",
+      advanceRoundOnSuccess: rushMode && autoAdvance,
       timingConfig: loadTimingConfig(),
       afterStart: (currentAdapter) => this.applyGamePreferences(currentAdapter),
-      initializeField: resetField
-    });
-    const result = nativeCurrent
-      ? await this.withCurrentAdapterRetry(run)
-      : await run(this.adapterFactory(Date.now(), true, "current"));
-    this.database.recordRun(result, mode);
+      initializeField: resetField,
+      signal: activeExecution.controller.signal
+      });
+    };
+    const executionPromise = nativeCurrent
+      ? this.withCurrentAdapterRetry(run, { signal: activeExecution.controller.signal })
+      : run(this.adapterFactory(Date.now(), true, "current"));
+    activeExecution.promise = executionPromise;
+    this.activeExecution = activeExecution;
+    let result;
+    try {
+      result = await executionPromise;
+    } finally {
+      if (this.activeExecution === activeExecution) this.activeExecution = null;
+    }
+    const runRecord = this.database.recordRun(result, mode);
+    const repairActions = result.repairObservations ?? [];
+    const repairPlan = materializeImplicitRepairNodes(parsedScript, repairActions);
     if (result.success) this.database.recordSolutionCandidate?.({
-      formationText: serializeFormation(formation), script: parsedScript,
+      formationText: serializeFormation(executionFormation), script: repairPlan.script,
       requiredSun: result.sunSpent, minInitialSun: result.minInitialSun,
       testType: "single", trials: 1
     });
-    return { ...result, resetField };
+    const repairNodes = repairPlan.repairNodes;
+    let repairDatabase = null;
+    if (repairNodes.length && (result.success || repairActions.length)) {
+      repairDatabase = this.database.recordRepairAttempt?.({
+        executionRunId: Number(runRecord?.lastInsertRowid ?? 0) || null,
+        formationText: serializeFormation(executionFormation), script: repairPlan.script, repairNodes, actions: repairPlan.actions,
+        success: result.success, failureReason: result.failureReason,
+        requiredSun: result.sunSpent, minInitialSun: result.minInitialSun, mode
+      }) ?? null;
+    }
+    return { ...result, resetField, autoAdvance, repairStored: Boolean(repairDatabase), repairDatabase };
   }
 
-  async verify({ formationText, language, trials = 200, minSuccessRate = 0.98, store = true, simulator = false, maxBatchWallTimeMs }) {
-    const operation = () => this.verifyNow({ formationText, language, trials, minSuccessRate, store, simulator, maxBatchWallTimeMs });
+  async verify({ formationText, language, trials = 200, minSuccessRate = 0.98, store = true, simulator = false, maxBatchWallTimeMs, mode = "human" }) {
+    const operation = () => this.verifyNow({ formationText, language, trials, minSuccessRate, store, simulator, maxBatchWallTimeMs, mode });
     const queued = this.batchQueue.then(operation, operation);
     this.batchQueue = queued.catch(() => {});
     return queued;
   }
 
-  async verifyNow({ formationText, language, trials, minSuccessRate, store, simulator, maxBatchWallTimeMs }) {
+  async verifyNow({ formationText, language, trials, minSuccessRate, store, simulator, maxBatchWallTimeMs, mode = "human" }) {
     const formation = parseFormation(formationText);
     const script = parseScript(language);
+    if ((script.meta?.visualNodes ?? []).some((node) => node.nodeMode === "repair_observe")) {
+      throw new AppError("REPAIR_SINGLE_EXECUTION_ONLY", "补僵尸观察节点仅支持单次真实时间执行，不能用于批量验证", 400);
+    }
     const useNative = !simulator && ["toolkit", "rpze", "rpc"].includes(this.config.adapter);
+    const singleLaneNoStore = mode === "single-lane" && store === false;
+    const runAllTrials = singleLaneNoStore;
     const run = async () => {
       const batchAdapter = useNative ? await this.prepareBatchAdapter() : null;
       return runTrials({
@@ -148,6 +184,7 @@ export class AizeService {
         reuseAdapter: useNative,
         requireGoal: true,
         timingConfig: loadTimingConfig(),
+        runAllTrials,
         adapterFactory: (seed) => this.batchAdapterFactory(seed + 1, simulator)
       });
     };
@@ -160,18 +197,18 @@ export class AizeService {
       summary = await run();
     }
     const admissionAccepted = summary.accepted && summary.trials >= 200 && summary.successRate >= 0.98;
-    if (summary.accepted) this.database.recordSolutionCandidate?.({
+    if (!singleLaneNoStore && summary.accepted) this.database.recordSolutionCandidate?.({
       formationText: serializeFormation(formation), script,
       requiredSun: summary.avgSunSpent, minInitialSun: summary.minInitialSun,
       testType: "batch", trials: summary.trials
     });
-    if (!admissionAccepted || !store) return { ...summary, accepted: admissionAccepted, verificationMode: simulator ? "simulator" : "native", stored: false, storeRequested: store };
+    if (!admissionAccepted || !store) return { ...summary, accepted: admissionAccepted, verificationMode: simulator ? "simulator" : "native", stored: false, storeRequested: store, runAllTrials };
     const saved = this.database.saveVerified({
       plantKey: canonicalPlantKey(formation), formationText: serializeFormation(formation), targetRows: formation.targetRows,
       script, avgSunSpent: summary.avgSunSpent, minInitialSun: summary.minInitialSun,
       successRate: summary.successRate, avgDurationCs: summary.avgDurationCs, trials
     });
-    return { ...summary, accepted: admissionAccepted, verificationMode: simulator ? "simulator" : "native", stored: !saved.rejected, storeRequested: store, database: saved };
+    return { ...summary, accepted: admissionAccepted, verificationMode: simulator ? "simulator" : "native", stored: !saved.rejected, storeRequested: store, runAllTrials, database: saved };
   }
 
   admitVerified({ formationText, language, summary }) {
@@ -295,17 +332,15 @@ export class AizeService {
   }
 
   async resetField(formationText) {
+    await this.cancelActiveExecution("Execution stopped because the field is being reset");
     const formation = parseFormation(formationText);
-    const run = async () => {
-      const result = await this.getMaintenanceAdapter().resetField(formation);
+    const operation = () => this.withCurrentAdapterRetry(async (adapter) => {
+      const result = await adapter.resetField(formation);
       return { ...result, formation, canonical: serializeFormation(formation) };
-    };
-    try { return await run(); }
-    catch (error) {
-      if (!isStaleGameProcessError(error)) throw error;
-      await this.resetMaintenanceAdapter();
-      return run();
-    }
+    });
+    const queued = this.resetQueue.then(operation, operation);
+    this.resetQueue = queued.catch(() => {});
+    return queued;
   }
 
   async autoRun() {
@@ -356,6 +391,8 @@ export class AizeService {
   }
 
   async close() {
+    await this.cancelActiveExecution("AIZE service is shutting down");
+    await this.resetQueue.catch(() => {});
     await this.batchQueue.catch(() => {});
     await this.resetCurrentAdapter();
     await this.resetMaintenanceAdapter();
@@ -377,18 +414,80 @@ export class AizeService {
     this.batchAdapter = null;
   }
 
-  async withCurrentAdapterRetry(operation) {
+  async cancelActiveExecution(reason = "Execution cancelled") {
+    const active = this.activeExecution;
+    if (!active) return false;
+    active.controller.abort(reason);
+    active.adapter?.terminate?.(reason);
+    await active.promise?.catch(() => {});
+    if (this.activeExecution === active) this.activeExecution = null;
+    return true;
+  }
+
+  async withCurrentAdapterRetry(operation, { signal } = {}) {
+    await this.resetBatchAdapter();
     const run = async () => {
+      if (signal?.aborted) throw new AppError("EXECUTION_CANCELLED", "Execution was cancelled", 409);
       const adapter = this.currentAdapterFactory();
       try { return await operation(adapter); }
       finally { await adapter.close().catch(() => {}); }
     };
     try { return await run(); }
     catch (error) {
+      if (signal?.aborted || error?.code === "NATIVE_CANCELLED" || error?.code === "EXECUTION_CANCELLED") throw new AppError("EXECUTION_CANCELLED", "Execution was cancelled", 409);
       if (!isStaleGameProcessError(error)) throw error;
       return run();
     }
   }
+}
+
+function materializeImplicitRepairNodes(script, actions) {
+  const cloned = structuredClone(script);
+  const visualNodes = cloned.meta?.visualNodes;
+  if (!Array.isArray(visualNodes)) {
+    return { script: cloned, repairNodes: [], actions };
+  }
+  const repairNodes = visualNodes.filter((node) => node.nodeMode === "repair_observe");
+  const mappedActions = actions.map((action) => ({ ...action }));
+  const implicitGroups = new Map();
+  for (const action of mappedActions) {
+    if (!action.implicit) continue;
+    const key = `${action.row}:${action.insertionBeforeNodeId ?? "end"}`;
+    let node = implicitGroups.get(key);
+    if (!node) {
+      const id = uniqueVisualNodeId(visualNodes, `repair_auto_${action.row}`);
+      const zombieTypes = new Set();
+      node = {
+        id,
+        nodeMode: "repair_observe",
+        row: Number(action.row),
+        conditionRows: [],
+        purpose: { kind: "row_completed", row: Number(action.row) },
+        allowedZombieTypes: [],
+        implicit: true,
+        capturedAtCs: action.observedAtCs
+      };
+      const insertionIndex = action.insertionBeforeNodeId
+        ? visualNodes.findIndex((item) => item.id === action.insertionBeforeNodeId)
+        : visualNodes.length;
+      visualNodes.splice(insertionIndex < 0 ? visualNodes.length : insertionIndex, 0, node);
+      implicitGroups.set(key, { node, zombieTypes });
+      repairNodes.push(node);
+    }
+    const group = implicitGroups.get(key);
+    for (const zombie of action.action?.zombies ?? []) group.zombieTypes.add(zombie.zombieType);
+    group.node.allowedZombieTypes = [...group.zombieTypes];
+    action.repairNodeId = group.node.id;
+  }
+  return { script: cloned, repairNodes, actions: mappedActions };
+}
+
+function uniqueVisualNodeId(nodes, base) {
+  const ids = new Set(nodes.map((node) => node.id));
+  if (!ids.has(base)) return base;
+  let suffix = 2;
+  while (ids.has(`${base}_${suffix}`)) suffix += 1;
+  return `${base}_${suffix}`;
 }
 
 function finiteMetric(value, name) {

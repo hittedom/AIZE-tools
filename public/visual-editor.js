@@ -45,6 +45,7 @@ export function createVisualEditor({ api, toast, timingConfig = DEFAULT_TIMING_C
     addNode({ nodeMode: "precise_digger", zombieType: "digger", precisePrevious: candidates.at(-1).id });
   });
   document.querySelector("#add-loop-node").addEventListener("click", () => addNode({ nodeMode: "loop" }));
+  document.querySelector("#add-repair-node").addEventListener("click", () => addNode({ nodeMode: "repair_observe", row: state.globalRow }));
   document.querySelector("#initialize-placement").addEventListener("click", () => {
     if (!window.confirm("确定清空整个僵尸放置方案并恢复默认设置吗？")) return;
     state.nodes = [];
@@ -148,12 +149,12 @@ export function createVisualEditor({ api, toast, timingConfig = DEFAULT_TIMING_C
       if (knownIds.has(template.id) || knownNames.has(String(template.name).trim().toLocaleLowerCase())) continue;
       await api("/api/placement-templates", { method: "POST", body: JSON.stringify(template) });
     }
-    localStorage.removeItem(templateStorageKey);
     await refreshTemplates();
   }
 
   async function refreshTemplates() {
     state.templates = (await api("/api/placement-templates")).templates;
+    persistTemplates(templateStorageKey, state.templates);
     renderQuickPanel();
   }
 
@@ -167,12 +168,18 @@ export function createVisualEditor({ api, toast, timingConfig = DEFAULT_TIMING_C
       zombieType: initial.nodeMode === "precise_digger" ? "digger" : zombieType,
       row: initial.row ?? 1,
       col: initial.col ?? 6,
-      emergeCol: initial.emergeCol ?? 5,
+      emergeCol: initial.emergeCol ?? 1,
       precisePrevious: initial.precisePrevious ?? "",
-      conditionRows: initial.conditionRows ?? (state.nodes.length ? [[{ kind: "node_finished", reference: state.nodes.at(-1)?.id ?? "" }]] : []),
+      purpose: initial.purpose ?? { kind: "row_completed", row: initial.row ?? 1 },
+      allowedZombieTypes: initial.allowedZombieTypes ?? ZOMBIES.map((zombie) => zombie.value),
+      conditionRows: initial.conditionRows ?? (() => {
+        const previousZombieNode = state.nodes.findLast((node) => node.nodeMode !== "repair_observe");
+        return previousZombieNode ? [[{ kind: "node_finished", reference: previousZombieNode.id }]] : [];
+      })(),
       terminationCondition: initial.terminationCondition ?? { kind: "row_completed", row: initial.row ?? 1 },
       sunThreshold: initial.sunThreshold ?? null,
       placementDelayCs: initial.placementDelayCs ?? activeTimingConfig.defaultPlacementDelayCs,
+      bundleTarget: initial.bundleTarget ?? "",
       bundleWithPrevious: initial.bundleWithPrevious ?? false
     });
     state.activeNodeId = id;
@@ -215,18 +222,18 @@ export function createVisualEditor({ api, toast, timingConfig = DEFAULT_TIMING_C
     const references = state.nodes.slice(0, index);
     const precise = node.nodeMode === "precise_digger";
     const loop = node.nodeMode === "loop";
+    const repair = node.nodeMode === "repair_observe";
     const minCol = precise ? 6 : node.zombieType === "bungee" ? 1 : 6;
     const maxCol = precise ? 9 : node.zombieType === "bungee" ? 5 : 9;
     const metalCandidates = metalNodeCandidates(state.nodes, index);
+    const bundleCandidates = references.filter((item) => !["loop", "repair_observe"].includes(item.nodeMode));
     const previousOptions = metalCandidates.length
-      ? metalCandidates.map((item) => `<option value="${item.id}" ${item.id === node.precisePrevious ? "selected" : ""}>${item.id} · ${ZOMBIES.find((zombie) => zombie.value === item.zombieType)?.label ?? item.zombieType}</option>`).join("")
+      ? metalCandidates.map((item) => `<option value="${item.id}" ${item.id === node.precisePrevious ? "selected" : ""}>${nodeReferenceLabel(item)}</option>`).join("")
       : '<option value="">无可用带铁器节点</option>';
     card.innerHTML = `
-      <div class="node-card-head"><div><span class="node-index">${String(index + 1).padStart(2, "0")}</span><strong>${precise ? "接矿节点" : loop ? "循环节点" : "放置节点"} ${node.id}</strong></div><div class="node-card-actions"><button type="button" data-action="up" class="icon-button">↑</button><button type="button" data-action="down" class="icon-button">↓</button><button type="button" data-action="delete" class="icon-button danger">×</button></div></div>
+      <div class="node-card-head"><div><span class="node-index">${escapeHtml(node.id)}</span><strong>${precise ? "接矿节点" : loop ? "循环节点" : repair ? "补僵尸节点" : "放置节点"}</strong></div><div class="node-card-actions"><button type="button" data-action="up" class="icon-button">↑</button><button type="button" data-action="down" class="icon-button">↓</button><button type="button" data-action="delete" class="icon-button danger">×</button></div></div>
       <div class="node-form-grid">
-        <label>僵尸类型<select data-field="zombieType" ${precise ? "disabled" : ""}>${options(ZOMBIES, node.zombieType)}</select></label>
-        <label>放置行<select data-field="row">${numberOptions(1, 5, node.row)}</select></label>
-        <label>放置列<select data-field="col">${numberOptions(minCol, maxCol, node.col)}</select></label>
+        ${repair ? `<label>监控行<select data-field="row">${numberOptions(1, 5, node.row)}</select></label><label>补僵尸目的<select data-field="repairPurpose"><option value="row_completed" ${node.purpose?.kind === "row_completed" ? "selected" : ""}>帮助本行过关</option><option value="sunflower_cleanup" ${node.purpose?.kind === "sunflower_cleanup" ? "selected" : ""}>吃掉遗漏向日葵</option></select></label><label class="repair-zombie-types">允许记录的僵尸 ${ZOMBIES.map((zombie) => `<span><input type="checkbox" data-repair-zombie="${zombie.value}" ${node.allowedZombieTypes.includes(zombie.value) ? "checked" : ""}>${zombie.label}</span>`).join("")}</label>` : `<label>僵尸类型<select data-field="zombieType" ${precise ? "disabled" : ""}>${options(ZOMBIES, node.zombieType)}</select></label><label>放置行<select data-field="row">${numberOptions(1, 5, node.row)}</select></label><label>放置列<select data-field="col">${numberOptions(minCol, maxCol, node.col)}</select></label>`}
         ${precise ? `<label>出土列<select data-field="emergeCol">${numberOptions(1, Math.max(1, node.col - 1), node.emergeCol)}</select></label><label>上一带铁器节点<select data-field="precisePrevious" ${metalCandidates.length ? "" : "disabled"}>${previousOptions}</select></label><div class="precise-digger-timing">触发：${node.precisePrevious || "未选择"} 失去铁器，且任一激活磁力菇倒计时 ≤ <strong>${preciseDiggerCountdownCs(node.col, node.emergeCol)}cs</strong></div>` : ""}
       </div>`;
 
@@ -235,20 +242,19 @@ export function createVisualEditor({ api, toast, timingConfig = DEFAULT_TIMING_C
     if (!precise) form.append(createConditionEditor(node, references, automaticSun));
     if (loop) form.append(createTerminationEditor(node, references));
     const placementDelayLabel = document.createElement("label");
-    placementDelayLabel.innerHTML = `${precise ? "接矿延迟" : "放置延迟"}（cs）<input data-field="placementDelayCs" type="number" min="0" value="${node.placementDelayCs}">`;
+    placementDelayLabel.innerHTML = `${precise ? "接矿延迟" : node.bundleTarget ? "捆绑延迟" : "放置延迟"}（cs）<input data-field="placementDelayCs" type="number" min="0" value="${node.placementDelayCs}">`;
     if (precise) placementDelayLabel.title = "从上一节点僵尸失去铁器开始计时，到放置下一只矿工僵尸的延迟";
-    form.append(placementDelayLabel);
-    if (index > 0 && !precise && !loop && state.nodes[index - 1]?.nodeMode !== "precise_digger" && state.nodes[index - 1]?.nodeMode !== "loop") {
+    else if (node.bundleTarget) placementDelayLabel.title = "从被捆绑节点实际放置时开始计时，延迟结束后放置当前节点";
+    if (!repair) form.append(placementDelayLabel);
+    if (bundleCandidates.length && !precise && !loop && !repair) {
       const bundleLabel = document.createElement("label");
-      bundleLabel.className = "bundle-field toggle";
-      bundleLabel.innerHTML = `<input data-field="bundleWithPrevious" type="checkbox" ${node.bundleWithPrevious ? "checked" : ""}>&#19982;&#19978;&#19968;&#33410;&#28857;&#25414;&#32465;`;
+      bundleLabel.className = "bundle-field";
+      bundleLabel.innerHTML = `捆绑节点<select data-field="bundleTarget"><option value="">不捆绑</option>${bundleCandidates.map((item) => `<option value="${item.id}" ${node.bundleTarget === item.id ? "selected" : ""}>${nodeReferenceLabel(item)}</option>`).join("")}</select>`;
       form.append(bundleLabel);
     }
     const summary = document.createElement("div");
     summary.className = "node-summary";
-    let bundleRootIndex = index;
-    while (bundleRootIndex > 0 && state.nodes[bundleRootIndex].bundleWithPrevious) bundleRootIndex -= 1;
-    summary.textContent = summarizeNode(node, state.nodes[bundleRootIndex]?.id, automaticSun);
+    summary.textContent = summarizeNode(node, node.bundleTarget, automaticSun);
     card.querySelector(".node-card-head").after(summary);
     const expandCard = (event) => {
       if (expanded || event.target.closest("button,input,select,textarea")) return;
@@ -264,15 +270,23 @@ export function createVisualEditor({ api, toast, timingConfig = DEFAULT_TIMING_C
 
     card.querySelectorAll("[data-field]").forEach((input) => input.addEventListener("change", () => {
       const field = input.dataset.field;
-      node[field] = field === "bundleWithPrevious" ? input.checked : ["row", "col", "emergeCol", "placementDelayCs"].includes(field) ? Number(input.value) : input.value;
+      if (field === "repairPurpose") node.purpose = { kind: input.value, row: node.row };
+      else node[field] = ["row", "col", "emergeCol", "placementDelayCs"].includes(field) ? Number(input.value) : input.value;
+      if (field === "bundleTarget") node.bundleWithPrevious = Boolean(node.bundleTarget);
+      if (field === "row" && repair) node.purpose = { ...(node.purpose ?? { kind: "row_completed" }), row: node.row };
       if (field === "zombieType") {
         node.col = node.zombieType === "bungee" ? Math.min(node.col, 5) : Math.max(node.col, 6);
         render();
       } else if (field === "col") {
-        node.emergeCol = Math.min(node.emergeCol ?? 5, node.col - 1);
+        node.emergeCol = Math.min(node.emergeCol ?? 1, node.col - 1);
         render();
-      } else if (["bundleWithPrevious", "emergeCol", "precisePrevious"].includes(field)) render();
+      } else if (["bundleTarget", "emergeCol", "precisePrevious"].includes(field)) render();
       compile();
+    }));
+    card.querySelectorAll("[data-repair-zombie]").forEach((input) => input.addEventListener("change", () => {
+      node.allowedZombieTypes = [...card.querySelectorAll("[data-repair-zombie]:checked")].map((item) => item.dataset.repairZombie);
+      compile();
+      renderGraph();
     }));
     card.querySelector('[data-action="delete"]').addEventListener("click", () => { state.nodes.splice(index, 1); state.activeNodeId = state.nodes[Math.min(index, state.nodes.length - 1)]?.id ?? null; render(); compile(); });
     card.querySelector('[data-action="up"]').addEventListener("click", () => move(index, -1));
@@ -283,7 +297,7 @@ export function createVisualEditor({ api, toast, timingConfig = DEFAULT_TIMING_C
   function createConditionEditor(node, references, automaticSun) {
     const editor = document.createElement("div");
     editor.className = "condition-editor wide";
-    if (node.bundleWithPrevious) {
+    if (node.bundleTarget) {
       editor.innerHTML = '<div class="condition-editor-head"><strong>&#25918;&#32622;&#26465;&#20214;</strong><span>&#25414;&#32465;&#33410;&#28857;&#20351;&#29992;&#32452;&#39318;&#33410;&#28857;&#26465;&#20214;</span></div>';
       return editor;
     }
@@ -347,7 +361,8 @@ export function createVisualEditor({ api, toast, timingConfig = DEFAULT_TIMING_C
     }));
     editor.querySelectorAll("[data-condition-field]").forEach((input) => input.addEventListener("change", () => {
       const condition = node.conditionRows[Number(input.dataset.row)][Number(input.dataset.condition)];
-      const numericValue = input.dataset.unit === "peas" ? peasToHp(input.value) : Number(input.value);
+      let numericValue = input.dataset.unit === "peas" ? peasToHp(input.value) : Number(input.value);
+      if (condition.kind === "node_x_lte" && input.dataset.conditionField === "value") numericValue = Math.min(9, Math.max(0, formatGridPosition(numericValue)));
       condition[input.dataset.conditionField] = ["plantRow", "plantCol", "otherPlantRow", "otherPlantCol", "row", "value"].includes(input.dataset.conditionField) ? numericValue : input.value;
       render(); compile();
     }));
@@ -385,7 +400,7 @@ export function createVisualEditor({ api, toast, timingConfig = DEFAULT_TIMING_C
     const data = `data-row="${rowIndex}" data-condition="${conditionIndex}"`;
     if (["node_placed", "node_finished", "node_delay", "node_hp_lte", "node_x_lte", "node_metal_present", "node_metal_removed", "node_pole_landed"].includes(condition.kind)) {
       const candidates = condition.kind === "node_pole_landed" ? references.filter((item) => item.zombieType === "pole") : references;
-      const reference = `<select data-condition-field="reference" ${data}>${candidates.map((item) => `<option value="${item.id}" ${item.id === condition.reference ? "selected" : ""}>${item.id}</option>`).join("")}</select>`;
+      const reference = `<select data-condition-field="reference" ${data}>${candidates.map((item) => `<option value="${item.id}" ${item.id === condition.reference ? "selected" : ""}>${nodeReferenceLabel(item)}</option>`).join("")}</select>`;
       const value = condition.kind === "node_delay"
         ? `<input data-condition-field="value" ${data} type="number" min="0" value="${condition.value ?? 100}">`
           : condition.kind === "node_hp_lte"
@@ -395,7 +410,7 @@ export function createVisualEditor({ api, toast, timingConfig = DEFAULT_TIMING_C
               return `<span class="pea-health-input"><input data-condition-field="value" data-unit="peas" ${data} type="number" min="0" max="${hpToPeas(defaultHp)}" step="0.05" value="${hpToPeas(condition.value ?? defaultHp)}"><small>\u8c4c\u8c46\uff08${zombie?.label ?? "\u8be5\u50f5\u5c38"}\u6ee1\u8840${formatPeas(defaultHp)}\uff09</small></span>`;
             })()
           : condition.kind === "node_x_lte"
-            ? `<span class="coordinate-input"><span>X ≤</span><input data-condition-field="value" ${data} type="number" min="-200" max="1200" step="1" value="${condition.value ?? 500}"></span>`
+            ? `<span class="coordinate-input"><span>到达</span><input data-condition-field="value" ${data} type="number" min="0" max="9" step="0.01" value="${formatGridPosition(condition.value ?? 5)}"><span>格</span></span>`
             : "";
       return reference + value;
     }
@@ -406,14 +421,14 @@ export function createVisualEditor({ api, toast, timingConfig = DEFAULT_TIMING_C
       return first + relation + second;
     }
     if (condition.kind === "zombie_stack") {
-      const optionList = (selected) => references.map((item) => `<option value="${item.id}" ${item.id === selected ? "selected" : ""}>${item.id} · ${ZOMBIES.find((zombie) => zombie.value === item.zombieType)?.label ?? item.zombieType}</option>`).join("");
+      const optionList = (selected) => references.map((item) => `<option value="${item.id}" ${item.id === selected ? "selected" : ""}>${nodeReferenceLabel(item)}</option>`).join("");
       return `<select data-condition-field="leftReference" ${data}>${optionList(condition.leftReference)}</select><span class="memory-relation">地址小于</span><select data-condition-field="rightReference" ${data}>${optionList(condition.rightReference)}</select>`;
     }
     if (["plant_dead", "plant_alive", "plant_hp_lte", "plant_ize_sun_remaining_lte", "plant_ize_sun_remaining_gte", "plant_magnet_sucking", "plant_magnet_countdown_lte", "plant_attack_slowest"].includes(condition.kind)) {
       const plant = `<select data-condition-field="plantRow" ${data}>${numberOptions(1, 5, condition.plantRow ?? 1)}</select><select data-condition-field="plantCol" ${data}>${numberOptions(1, 5, condition.plantCol ?? 5)}</select>`;
       return plant + (["plant_hp_lte", "plant_ize_sun_remaining_lte", "plant_ize_sun_remaining_gte", "plant_magnet_countdown_lte"].includes(condition.kind) ? `<input data-condition-field="value" ${data} type="number" min="0" step="25" value="${condition.value ?? visualConditionDefaultValue(condition.kind)}">` : "");
     }
-    if (condition.kind === "row_completed") return `<select data-condition-field="row" ${data}>${numberOptions(1, 5, condition.row ?? 1)}</select>`;
+    if (["row_completed", "row_not_completed"].includes(condition.kind)) return `<select data-condition-field="row" ${data}>${numberOptions(1, 5, condition.row ?? 1)}</select>`;
     return "";
   }
 
@@ -442,7 +457,7 @@ export function createVisualEditor({ api, toast, timingConfig = DEFAULT_TIMING_C
         };
       }
       nodes[spawnName] = {
-        actions: [...(!condition && node.placementDelayCs ? [{ op: "sleep", cs: node.placementDelayCs }] : []), { op: "spawn", zombies: [{ id: `${node.id}_z1`, type: node.zombieType, row: node.row, col: node.col }] }],
+        actions: node.nodeMode === "repair_observe" ? [] : [...(!condition && node.placementDelayCs ? [{ op: "sleep", cs: node.placementDelayCs }] : []), { op: "spawn", zombies: [{ id: `${node.id}_z1`, type: node.zombieType, row: node.row, col: node.col }] }],
         transition: { type: "goto", target: nextName }
       };
     });
@@ -535,6 +550,15 @@ export function createVisualEditor({ api, toast, timingConfig = DEFAULT_TIMING_C
     });
   }
 
+  function resetPlan() {
+    state.nodes = [];
+    state.sequence = 0;
+    state.activeNodeId = null;
+    state.executionTimeoutCs = activeTimingConfig.executionTimeoutCs;
+    document.querySelector("#execution-timeout").value = activeTimingConfig.executionTimeoutCs / 100;
+    addNode();
+  }
+
   function options(items, selected) { return items.map((item) => `<option value="${item.value}" ${item.value === selected ? "selected" : ""}>${item.label}${item.cost ? ` · ${item.cost}阳光` : ""}</option>`).join(""); }
   function conditionTypeOptions(selected, references) {
     return TRIGGERS.map((item) => {
@@ -546,7 +570,7 @@ export function createVisualEditor({ api, toast, timingConfig = DEFAULT_TIMING_C
   function numberOptions(start, end, selected) { return Array.from({ length: end - start + 1 }, (_, index) => start + index).map((value) => `<option value="${value}" ${value === selected ? "selected" : ""}>${value}</option>`).join(""); }
 
   addNode();
-  return { getLanguage: () => scriptBox.value, validateCode, loadScript, appendNodes, getGlobalRow: () => state.globalRow, getGlobalPosition: () => ({ row: state.globalRow, col: state.globalCol }) };
+  return { getLanguage: () => scriptBox.value, validateCode, loadScript, appendNodes, resetPlan, getGlobalRow: () => state.globalRow, getGlobalPosition: () => ({ row: state.globalRow, col: state.globalCol }) };
 }
 
 export function instantiateTemplateNodes(templateNodes, startSequence = 0, targetRow = null) {
@@ -567,6 +591,7 @@ export function instantiateTemplateNodes(templateNodes, startSequence = 0, targe
     const oldId = node.id;
     node.id = idMap.get(oldId);
     if (node.precisePrevious && idMap.has(node.precisePrevious)) node.precisePrevious = idMap.get(node.precisePrevious);
+    if (node.bundleTarget && idMap.has(node.bundleTarget)) node.bundleTarget = idMap.get(node.bundleTarget);
     for (const row of node.conditionRows ?? []) for (const condition of row) remapCondition(condition);
     remapCondition(node.terminationCondition);
     if (targetRow !== null) remapTemplateNodeRow(node, targetRow);
@@ -611,8 +636,11 @@ function escapeHtml(value) {
 export function normalizeReferences(nodes) {
   const referenceTriggers = new Set(["node_placed", "node_finished", "node_delay", "node_hp_lte", "node_x_lte", "node_metal_present", "node_metal_removed", "node_pole_landed"]);
   nodes.forEach((node, index) => {
-    if (index === 0 || ["precise_digger", "loop"].includes(node.nodeMode) || ["precise_digger", "loop"].includes(nodes[index - 1]?.nodeMode)) node.bundleWithPrevious = false;
-    const previous = nodes.slice(0, index);
+    const previous = nodes.slice(0, index).filter((item) => item.nodeMode !== "repair_observe");
+    const bundleCandidates = previous.filter((item) => item.nodeMode !== "loop");
+    if (!node.bundleTarget && node.bundleWithPrevious) node.bundleTarget = bundleCandidates.at(-1)?.id ?? "";
+    if (["precise_digger", "loop", "repair_observe"].includes(node.nodeMode) || !bundleCandidates.some((item) => item.id === node.bundleTarget)) node.bundleTarget = "";
+    node.bundleWithPrevious = Boolean(node.bundleTarget);
     if (node.nodeMode === "precise_digger") {
       const candidates = metalNodeCandidates(nodes, index);
       if (!candidates.some((item) => item.id === node.precisePrevious)) node.precisePrevious = candidates.at(-1)?.id ?? "";
@@ -665,10 +693,10 @@ export function defaultVisualCondition(references, kind = null) {
   const selectedKind = kind ?? (references.length ? "node_finished" : "plant_alive");
   if (["node_placed", "node_finished", "node_delay", "node_hp_lte", "node_x_lte", "node_metal_present", "node_metal_removed", "node_pole_landed"].includes(selectedKind)) {
     const reference = selectedKind === "node_pole_landed" ? references.filter((item) => item.zombieType === "pole").at(-1) : references.at(-1);
-    const value = selectedKind === "node_delay" ? 100 : selectedKind === "node_hp_lte" ? zombieForReference(references, reference?.id)?.hp ?? 100 : selectedKind === "node_x_lte" ? 500 : null;
+    const value = selectedKind === "node_delay" ? 100 : selectedKind === "node_hp_lte" ? zombieForReference(references, reference?.id)?.hp ?? 100 : selectedKind === "node_x_lte" ? 5 : null;
     return { kind: selectedKind, reference: reference?.id ?? "", ...(value === null ? {} : { value }) };
   }
-  if (selectedKind === "row_completed") return { kind: selectedKind, row: 1 };
+  if (["row_completed", "row_not_completed"].includes(selectedKind)) return { kind: selectedKind, row: 1 };
   if (["plant_stack", "plant_memory_before", "plant_memory_after"].includes(selectedKind)) return { kind: selectedKind, plantRow: 1, plantCol: 1, otherPlantRow: 1, otherPlantCol: 2 };
   if (selectedKind === "zombie_stack") return { kind: selectedKind, leftReference: references.at(-2)?.id ?? "", rightReference: references.at(-1)?.id ?? "" };
   return { kind: selectedKind, plantRow: 1, plantCol: 5, ...(["plant_hp_lte", "plant_ize_sun_remaining_lte", "plant_ize_sun_remaining_gte", "plant_magnet_countdown_lte"].includes(selectedKind) ? { value: visualConditionDefaultValue(selectedKind) } : {}) };
@@ -690,9 +718,22 @@ function formatPeas(hp) {
   return Number(hpToPeas(hp).toFixed(2));
 }
 
+export function formatGridPosition(grid) {
+  return Number(Math.min(9, Math.max(0, Number(grid ?? 0))).toFixed(2));
+}
+
+export function pixelToGridPosition(pixel) {
+  return formatGridPosition(Number(pixel) / 80);
+}
+
 function zombieForReference(references, reference) {
   const zombieType = references.find((item) => item.id === reference)?.zombieType;
   return ZOMBIES.find((item) => item.value === zombieType);
+}
+
+export function nodeReferenceLabel(node) {
+  const zombie = ZOMBIES.find((item) => item.value === node.zombieType)?.label ?? node.zombieType;
+  return `${node.id} · ${zombie} · ${node.row}-${node.col}`;
 }
 
 export function migrateConditionModel(node, index = 0) {
@@ -700,14 +741,24 @@ export function migrateConditionModel(node, index = 0) {
   if (node.nodeMode === "precise_digger") {
     node.zombieType = "digger";
     node.col = Math.min(9, Math.max(6, Number(node.col ?? 6)));
-    node.emergeCol = Math.min(node.col - 1, Math.max(1, Number(node.emergeCol ?? node.col - 1)));
+    node.emergeCol = Math.min(node.col - 1, Math.max(1, Number(node.emergeCol ?? 1)));
     node.precisePrevious ??= "";
     node.conditionRows = [];
     node.bundleWithPrevious = false;
+    node.bundleTarget = "";
   }
   if (node.nodeMode === "loop") {
     node.terminationCondition ??= { kind: "row_completed", row: Number(node.row ?? 1) };
     node.bundleWithPrevious = false;
+    node.bundleTarget = "";
+  }
+  if (node.nodeMode === "repair_observe") {
+    node.purpose ??= { kind: "row_completed", row: Number(node.row ?? 1) };
+    node.allowedZombieTypes ??= ZOMBIES.map((zombie) => zombie.value);
+    node.bundleWithPrevious = false;
+    node.bundleTarget = "";
+    node.sunThreshold = null;
+    node.placementDelayCs = 0;
   }
   if (!Array.isArray(node.conditionRows)) {
     if (node.trigger === "sun_gte") {
@@ -726,8 +777,14 @@ export function migrateConditionModel(node, index = 0) {
     }
   }
   node.sunThreshold = node.sunThreshold === undefined ? null : node.sunThreshold;
+  for (const row of node.conditionRows) {
+    for (const condition of row) {
+      if (condition.kind === "node_x_lte" && Number(condition.value) > 9) condition.value = pixelToGridPosition(condition.value);
+    }
+  }
   node.placementDelayCs ??= 0;
-  node.bundleWithPrevious = index > 0 && Boolean(node.bundleWithPrevious);
+  node.bundleTarget ??= "";
+  node.bundleWithPrevious = index > 0 && (Boolean(node.bundleTarget) || Boolean(node.bundleWithPrevious));
   delete node.trigger;
   delete node.reference;
   delete node.plantRow;
@@ -743,7 +800,7 @@ export function compileVisualCondition(condition) {
     node_finished: { kind: "zombie.dead", id: zombieId },
     node_delay: { kind: "zombie.spawn.elapsed.gte", id: zombieId, value: Number(condition.value ?? 0) },
     node_hp_lte: { kind: "zombie.hp.lte", id: zombieId, value: Number(condition.value ?? 0) },
-    node_x_lte: { kind: "zombie.x.lte", id: zombieId, value: Number(condition.value ?? 500) },
+    node_x_lte: { kind: "zombie.grid.lte", id: zombieId, value: Number(condition.value ?? 5) },
     node_metal_present: { kind: "zombie.metal.present", id: zombieId },
     node_metal_removed: { kind: "zombie.metal.removed", id: zombieId },
     node_pole_landed: { kind: "zombie.pole.landed", id: zombieId },
@@ -759,7 +816,8 @@ export function compileVisualCondition(condition) {
     zombie_stack: { kind: "zombie.memory.before", id: `${condition.leftReference}_z1`, otherId: `${condition.rightReference}_z1` },
     plant_memory_before: { kind: "plant.memory.before", row: Number(condition.plantRow), col: Number(condition.plantCol), otherRow: Number(condition.otherPlantRow), otherCol: Number(condition.otherPlantCol) },
     plant_memory_after: { kind: "plant.memory.after", row: Number(condition.plantRow), col: Number(condition.plantCol), otherRow: Number(condition.otherPlantRow), otherCol: Number(condition.otherPlantCol) },
-    row_completed: { kind: "row.completed", row: Number(condition.row) }
+    row_completed: { kind: "row.completed", row: Number(condition.row) },
+    row_not_completed: { kind: "row.not_completed", row: Number(condition.row) }
   };
   return map[condition.kind] ?? null;
 }
@@ -778,23 +836,30 @@ export function compileNodeCondition(node) {
   const rows = (node.conditionRows ?? []).map((row) => row.map(compileVisualCondition).filter(Boolean)).filter((row) => row.length);
   const rowConditions = rows.map((row) => row.length === 1 ? row[0] : { kind: "all", conditions: row });
   let condition = rowConditions.length === 0 ? null : rowConditions.length === 1 ? rowConditions[0] : { kind: "any", conditions: rowConditions };
+  if (node.nodeMode === "repair_observe") return condition;
   const sun = { kind: "sun.gte", value: effectiveSunThreshold(node) };
   condition = condition ? { kind: "all", conditions: [condition, sun] } : sun;
   return condition;
 }
 
 export function visualAutomaticSunThreshold(node) {
+  if (node.nodeMode === "repair_observe") return 0;
   return ZOMBIES.find((item) => item.value === node.zombieType)?.cost ?? 0;
 }
 
 export function visualBundledSunThreshold(nodes, index) {
-  let rootIndex = index;
-  while (rootIndex > 0 && nodes[rootIndex]?.bundleWithPrevious) rootIndex -= 1;
-  let total = visualAutomaticSunThreshold(nodes[rootIndex]);
-  for (let follower = rootIndex + 1; follower < nodes.length && nodes[follower].bundleWithPrevious; follower += 1) {
-    total += visualAutomaticSunThreshold(nodes[follower]);
+  const rootId = visualBundleRootId(nodes, index);
+  return nodes.reduce((total, node, nodeIndex) => visualBundleRootId(nodes, nodeIndex) === rootId ? total + visualAutomaticSunThreshold(node) : total, 0);
+}
+
+function visualBundleRootId(nodes, index) {
+  let node = nodes[index];
+  const visited = new Set();
+  while (node?.bundleTarget && !visited.has(node.id)) {
+    visited.add(node.id);
+    node = nodes.find((item) => item.id === node.bundleTarget);
   }
-  return total;
+  return node?.id ?? nodes[index]?.id;
 }
 
 export function effectiveSunThreshold(node) {
@@ -803,6 +868,7 @@ export function effectiveSunThreshold(node) {
 
 export function summarizeNode(node, bundleRootId, automaticSunOverride = null) {
   const zombie = ZOMBIES.find((item) => item.value === node.zombieType)?.label ?? node.zombieType;
+  if (node.nodeMode === "repair_observe") return `监控${node.row}路 · ${node.purpose?.kind === "sunflower_cleanup" ? "吃掉遗漏向日葵" : "帮助本行过关"} · 记录用户手动补僵尸`;
   if (node.nodeMode === "precise_digger") {
     const sunThreshold = node.sunThreshold === null || node.sunThreshold === undefined ? effectiveSunThreshold(node) : Number(node.sunThreshold);
     const delay = node.placementDelayCs ? ` · 接矿延迟${node.placementDelayCs}cs` : "";
@@ -814,7 +880,7 @@ export function summarizeNode(node, bundleRootId, automaticSunOverride = null) {
     node_finished: `${condition.reference}\u6b7b`,
     node_delay: `${condition.reference}\u653e\u7f6e\u540e${condition.value}cs`,
     node_hp_lte: `${condition.reference}\u8840\u91cf\u2264${formatPeas(condition.value)}\u8c4c\u8c46`,
-    node_x_lte: `${condition.reference} X≤${condition.value}`,
+    node_x_lte: `${condition.reference}到达${formatGridPosition(condition.value)}格`,
     node_metal_present: `${condition.reference}\u4ecd\u6709\u94c1\u5668`,
     node_metal_removed: `${condition.reference}\u94c1\u5668\u5df2\u88ab\u5438\u8d70`,
     node_pole_landed: `${condition.reference}\u6491\u6746\u5df2\u843d\u5730`,
@@ -830,14 +896,15 @@ export function summarizeNode(node, bundleRootId, automaticSunOverride = null) {
     zombie_stack: `${condition.leftReference}僵尸栈位<${condition.rightReference}`,
     plant_memory_before: `${condition.plantRow}-${condition.plantCol}地址低于${condition.otherPlantRow}-${condition.otherPlantCol}`,
     plant_memory_after: `${condition.plantRow}-${condition.plantCol}地址高于${condition.otherPlantRow}-${condition.otherPlantCol}`,
-    row_completed: `${condition.row}路已通过`
+    row_completed: `${condition.row}路已通过`,
+    row_not_completed: `${condition.row}路未通过`
   })[condition.kind] ?? condition.kind;
   const rows = migrated.conditionRows.map((row) => row.map(leaf).join(" \u4e14 "));
   let expression = rows.length ? rows.map((row) => rows.length > 1 ? `(${row})` : row).join(" \u6216 ") : "\u7acb\u5373\u653e\u7f6e";
   const sunThreshold = migrated.sunThreshold === null ? automaticSunOverride ?? effectiveSunThreshold(migrated) : effectiveSunThreshold(migrated);
   expression = `${expression} \u4e14 \u9633\u5149\u2265${sunThreshold}${migrated.sunThreshold === null ? "(\u81ea\u52a8)" : ""}`;
-  const condition = node.bundleWithPrevious ? `${bundleRootId ?? "\u4e0a\u8282\u70b9"}\u6346\u7ed1` : expression;
-  const delay = node.placementDelayCs ? ` \u00b7 \u5ef6\u8fdf${node.placementDelayCs}cs` : "";
+  const condition = node.bundleTarget ? `${bundleRootId ?? "\u4e0a\u8282\u70b9"}\u6346\u7ed1` : expression;
+  const delay = node.placementDelayCs ? ` \u00b7 ${node.bundleTarget ? "捆绑延迟" : "延迟"}${node.placementDelayCs}cs` : "";
   const loop = node.nodeMode === "loop" ? ` · 循环至${summarizeVisualCondition(node.terminationCondition)}` : "";
   return `${zombie} \u00b7 ${node.row}-${node.col} \u00b7 ${condition}${delay}${loop}`;
 }
@@ -845,6 +912,7 @@ export function summarizeNode(node, bundleRootId, automaticSunOverride = null) {
 function summarizeVisualCondition(condition) {
   if (!condition || condition.kind === "immediate") return "当前僵尸死亡";
   if (condition.kind === "row_completed") return `${condition.row}路通过`;
+  if (condition.kind === "row_not_completed") return `${condition.row}路未通过`;
   if (condition.reference) return `${condition.reference}:${condition.kind}`;
   if (condition.leftReference) return `${condition.leftReference}<${condition.rightReference}:${condition.kind}`;
   if (condition.plantRow) return `${condition.plantRow}-${condition.plantCol}:${condition.kind}`;
@@ -886,6 +954,7 @@ export function translateScriptToVisualNodes(script) {
             conditionRows: index === 0 ? structuredClone(conditionFields.conditionRows) : [],
             sunThreshold: index === 0 ? conditionFields.sunThreshold : null,
             placementDelayCs: index === 0 ? placementDelayCs : 0,
+            bundleTarget: index > 0 ? visualNodes.at(-1)?.id ?? "" : "",
             bundleWithPrevious: index > 0
           };
           if (preciseFields) Object.assign(visualNode, preciseFields);
@@ -944,7 +1013,8 @@ function visualLeafFromCondition(condition, zombieNodeIds) {
   if (condition.kind === "zombie.dead") return { kind: "node_finished", reference: referencedVisualNode(condition.id, zombieNodeIds) };
   if (condition.kind === "zombie.spawn.elapsed.gte") return { kind: "node_delay", reference: referencedVisualNode(condition.id, zombieNodeIds), value: condition.value };
   if (condition.kind === "zombie.hp.lte") return { kind: "node_hp_lte", reference: referencedVisualNode(condition.id, zombieNodeIds), value: condition.value };
-  if (condition.kind === "zombie.x.lte") return { kind: "node_x_lte", reference: referencedVisualNode(condition.id, zombieNodeIds), value: condition.value };
+  if (condition.kind === "zombie.grid.lte") return { kind: "node_x_lte", reference: referencedVisualNode(condition.id, zombieNodeIds), value: condition.value };
+  if (condition.kind === "zombie.x.lte") return { kind: "node_x_lte", reference: referencedVisualNode(condition.id, zombieNodeIds), value: pixelToGridPosition(condition.value) };
   if (condition.kind === "zombie.metal.present") return { kind: "node_metal_present", reference: referencedVisualNode(condition.id, zombieNodeIds) };
   if (condition.kind === "zombie.metal.removed") return { kind: "node_metal_removed", reference: referencedVisualNode(condition.id, zombieNodeIds) };
   if (condition.kind === "zombie.pole.landed") return { kind: "node_pole_landed", reference: referencedVisualNode(condition.id, zombieNodeIds) };
@@ -960,6 +1030,7 @@ function visualLeafFromCondition(condition, zombieNodeIds) {
   if (condition.kind === "plant.memory.after") return { kind: "plant_stack", plantRow: condition.otherRow, plantCol: condition.otherCol, otherPlantRow: condition.row, otherPlantCol: condition.col };
   if (condition.kind === "zombie.memory.before") return { kind: "zombie_stack", leftReference: referencedVisualNode(condition.id, zombieNodeIds), rightReference: referencedVisualNode(condition.otherId, zombieNodeIds) };
   if (condition.kind === "row.completed") return { kind: "row_completed", row: condition.row };
+  if (condition.kind === "row.not_completed") return { kind: "row_not_completed", row: condition.row };
   throw new Error(`Unsupported visual condition: ${condition.kind}`);
 }
 

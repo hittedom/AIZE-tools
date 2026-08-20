@@ -2,6 +2,8 @@
   "executionTimeoutCs": 60000,
   "conditionPollCs": 1,
   "defaultPlacementDelayCs": 0,
+  "repairActionGroupingWindowCs": 5,
+  "repairActionMaxGroupSize": 3,
   "preciseDiggerTimingCs": {
     "6": { "1": 587, "2": 470, "3": 352, "4": 235, "5": 117 },
     "7": { "1": 714, "2": 587, "3": 470, "4": 352, "5": 235 },

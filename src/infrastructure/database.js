@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { createHash, randomUUID } from "node:crypto";
 import { backup, DatabaseSync } from "node:sqlite";
 
 export class SolutionDatabase {
@@ -55,6 +56,52 @@ export class SolutionDatabase {
         created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
         UNIQUE(formation_text, script_json, required_sun, min_initial_sun)
       );
+      CREATE TABLE IF NOT EXISTS repair_bindings (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        binding_key TEXT NOT NULL UNIQUE,
+        formation_hash TEXT NOT NULL,
+        formation_text TEXT NOT NULL,
+        deterministic_plan_hash TEXT NOT NULL,
+        deterministic_plan_json TEXT NOT NULL,
+        repair_node_id TEXT NOT NULL,
+        repair_node_json TEXT NOT NULL,
+        purpose_json TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE TABLE IF NOT EXISTS repair_attempts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        attempt_key TEXT NOT NULL UNIQUE,
+        execution_run_id INTEGER,
+        formation_text TEXT NOT NULL,
+        deterministic_plan_json TEXT NOT NULL,
+        success INTEGER NOT NULL,
+        failure_reason TEXT,
+        required_sun REAL NOT NULL,
+        min_initial_sun REAL NOT NULL,
+        mode TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY(execution_run_id) REFERENCES execution_runs(id) ON DELETE SET NULL
+      );
+      CREATE TABLE IF NOT EXISTS repair_attempt_bindings (
+        attempt_id INTEGER NOT NULL,
+        binding_id INTEGER NOT NULL,
+        PRIMARY KEY(attempt_id, binding_id),
+        FOREIGN KEY(attempt_id) REFERENCES repair_attempts(id),
+        FOREIGN KEY(binding_id) REFERENCES repair_bindings(id)
+      );
+      CREATE TABLE IF NOT EXISTS repair_manual_actions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        attempt_id INTEGER NOT NULL,
+        binding_id INTEGER NOT NULL,
+        action_index INTEGER NOT NULL,
+        observed_at_cs INTEGER NOT NULL,
+        snapshot_before_json TEXT NOT NULL,
+        action_json TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY(attempt_id) REFERENCES repair_attempts(id),
+        FOREIGN KEY(binding_id) REFERENCES repair_bindings(id),
+        UNIQUE(attempt_id, action_index)
+      );
     `);
   }
 
@@ -90,6 +137,53 @@ export class SolutionDatabase {
   recordRun(result, mode = "human", solutionId = null) {
     return this.db.prepare("INSERT INTO execution_runs(solution_id, success, mode, result_json) VALUES (?, ?, ?, ?)")
       .run(solutionId, result.success ? 1 : 0, mode, JSON.stringify(result));
+  }
+
+  recordRepairAttempt(record) {
+    const attemptKey = randomUUID();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const attemptResult = this.db.prepare(`
+        INSERT INTO repair_attempts(attempt_key, execution_run_id, formation_text, deterministic_plan_json, success, failure_reason, required_sun, min_initial_sun, mode)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(attemptKey, record.executionRunId ?? null, record.formationText, JSON.stringify(record.script), record.success ? 1 : 0,
+        record.failureReason ?? null, record.requiredSun, record.minInitialSun, record.mode);
+      const attemptId = Number(attemptResult.lastInsertRowid);
+      const bindings = new Map();
+      for (const node of record.repairNodes) {
+        const repairNodeJson = JSON.stringify(node);
+        const purposeJson = JSON.stringify(node.purpose ?? { kind: "row_completed", row: node.row });
+        const formationHash = stableHash(record.formationText);
+        const planJson = JSON.stringify(record.script);
+        const planHash = stableHash(planJson);
+        const bindingKey = stableHash(`${formationHash}\n${planHash}\n${node.id}\n${purposeJson}`);
+        this.db.prepare(`
+          INSERT OR IGNORE INTO repair_bindings(binding_key, formation_hash, formation_text, deterministic_plan_hash, deterministic_plan_json, repair_node_id, repair_node_json, purpose_json)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(bindingKey, formationHash, record.formationText, planHash, planJson, node.id, repairNodeJson, purposeJson);
+        const binding = this.db.prepare("SELECT * FROM repair_bindings WHERE binding_key=?").get(bindingKey);
+        bindings.set(node.id, binding);
+        this.db.prepare("INSERT OR IGNORE INTO repair_attempt_bindings(attempt_id, binding_id) VALUES (?, ?)").run(attemptId, binding.id);
+      }
+      record.actions.forEach((action, index) => {
+        const binding = bindings.get(action.repairNodeId);
+        if (!binding) return;
+        this.db.prepare(`
+          INSERT INTO repair_manual_actions(attempt_id, binding_id, action_index, observed_at_cs, snapshot_before_json, action_json)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `).run(attemptId, binding.id, index, action.observedAtCs, JSON.stringify(action.snapshotBefore), JSON.stringify(action.action));
+      });
+      const saved = {
+        attempt: this.db.prepare("SELECT * FROM repair_attempts WHERE id=?").get(attemptId),
+        bindings: [...bindings.values()],
+        actions: this.db.prepare("SELECT * FROM repair_manual_actions WHERE attempt_id=? ORDER BY action_index").all(attemptId)
+      };
+      this.db.exec("COMMIT");
+      return saved;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   recordSolutionCandidate(record) {
@@ -134,7 +228,7 @@ export class SolutionDatabase {
       await backup(this.db, temporary);
       const exported = new DatabaseSync(temporary);
       try {
-        if (!includeExecutionRuns) exported.exec("DELETE FROM execution_runs;");
+        if (!includeExecutionRuns) exported.exec("UPDATE repair_attempts SET execution_run_id=NULL; DELETE FROM execution_runs;");
         exported.exec("PRAGMA journal_mode = DELETE; VACUUM;");
       } finally {
         exported.close();
@@ -163,6 +257,10 @@ export class SolutionDatabase {
 
 function removeDatabaseFiles(filename) {
   for (const suffix of ["", "-wal", "-shm"]) fs.rmSync(`${filename}${suffix}`, { force: true });
+}
+
+function stableHash(value) {
+  return createHash("sha256").update(String(value)).digest("hex");
 }
 
 function templateRecord(row) {

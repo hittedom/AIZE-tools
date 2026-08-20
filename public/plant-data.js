@@ -41,7 +41,7 @@ export const TRIGGERS = [
   { value: "node_finished", label: "某节点僵尸全部死亡" },
   { value: "node_delay", label: "某节点放置后经过一段时间" },
   { value: "node_hp_lte", label: "某节点僵尸血量低于阈值" },
-  { value: "node_x_lte", label: "某节点到达指定 X 坐标" },
+  { value: "node_x_lte", label: "某节点到达指定格位置" },
   { value: "node_pole_landed", label: "\u67d0\u8282\u70b9\u6491\u6746\u8df3\u8dc3\u843d\u5730" },
   { value: "plant_dead", label: "指定植物死亡" },
   { value: "plant_alive", label: "指定植物存活" },
@@ -56,5 +56,6 @@ export const TRIGGERS = [
   { value: "node_metal_present", label: "关联僵尸仍穿戴铁器" },
   { value: "node_metal_removed", label: "关联僵尸铁器已被吸走" },
   { value: "row_completed", label: "某一路已通过" },
+  { value: "row_not_completed", label: "某一路未通过" },
   { value: "sun_gte", label: "阳光达到阈值" }
 ];

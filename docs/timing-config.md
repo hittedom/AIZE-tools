@@ -13,6 +13,8 @@ public/config/timing.json
 | `executionTimeoutCs` | `60000` | 整个解阵方案默认运行上限，即 600 秒 |
 | `conditionPollCs` | `1` | 等待条件的检查间隔 |
 | `defaultPlacementDelayCs` | `0` | 新增节点的默认放置延迟 |
+| `repairActionGroupingWindowCs` | `5` | 补僵尸观察中，从第一只手操僵尸起合并同一动作组的最大时间窗口 |
+| `repairActionMaxGroupSize` | `3` | 单次补僵尸手操动作组最多记录的僵尸数量，范围 1～3 |
 | `preciseDiggerTimingCs` | 见下方 | 放置列 6–9 到出土列 1–5 的完整接矿时间表 |
 | `magnetCountdownDefaultCs` | `587` | 磁力菇倒计时条件的默认值 |
 | `attackCooldownReadyCs` | `1` | 判断植物本轮索敌即将结束的倒计时值 |
@@ -21,6 +23,8 @@ public/config/timing.json
 前端在打开页面时读取一次配置，并在点击“检测生成代码”或执行前再次读取。后端在每次执行和批量验证开始前重新读取。因此修改 JSON 后不需要重新编译，也不需要重启服务；已经打开的页面直接点击执行即可重新加载配置。
 
 已经写入节点的显式放置延迟和已经导入代码中的显式整体超时不会被默认值强制覆盖。配置中的默认值主要作用于新节点和未显式设置的执行参数。
+
+补僵尸观察会把同一补节点、同一行中在 `repairActionGroupingWindowCs` 内出现的外部僵尸聚合为一个 `spawn_group`。窗口从该组第一只僵尸出现时开始计算，最多合并 `repairActionMaxGroupSize` 只；超过窗口或数量上限后建立新的动作组。每只僵尸的实际出现 cs、类型、位置和内存地址仍独立保存在动作组内。
 
 ## 接矿时间表
 

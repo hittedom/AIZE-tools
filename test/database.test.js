@@ -105,3 +105,43 @@ test("database export includes WAL data and omits execution history by default",
   database.close();
   for (const target of [filename, exportedFilename]) for (const suffix of ["", "-shm", "-wal"]) fs.rmSync(`${target}${suffix}`, { force: true });
 });
+
+test("repair attempts bind deterministic plans to manual zombie actions", async () => {
+  const dir = path.resolve(".test-data"); fs.mkdirSync(dir, { recursive: true });
+  const filename = path.join(dir, `db-repair-${process.pid}-${Date.now()}.sqlite`);
+  const exportedFilename = path.join(dir, `db-repair-export-${process.pid}-${Date.now()}.sqlite`);
+  const database = new SolutionDatabase(filename);
+  const script = { version: 1, entry: "success", meta: { visualNodes: [] }, nodes: { success: { actions: [], transition: { type: "finish", result: "success" } } } };
+  const repairNodes = [
+    { id: "repair-1", nodeMode: "repair_observe", row: 1, purpose: { kind: "row_completed", row: 1 } },
+    { id: "repair-2", nodeMode: "repair_observe", row: 2, purpose: { kind: "sunflower_cleanup", row: 2 } }
+  ];
+  const run = database.recordRun({ success: false }, "human");
+  const formationText = "1\n150\nh h h h h\n0 0 0 0 0\n0 0 0 0 0\n0 0 0 0 0\n0 0 0 0 0";
+  const first = database.recordRepairAttempt({
+    executionRunId: Number(run.lastInsertRowid), formationText, script, repairNodes,
+    actions: [{ repairNodeId: "repair-1", observedAtCs: 50, lastObservedAtCs: 52, snapshotBefore: { sun: 100 }, action: { op: "spawn_group", groupSize: 2, zombies: [{ zombieType: "imp", row: 1, col: 6, observedAtCs: 50 }, { zombieType: "cone", row: 1, col: 7, observedAtCs: 52 }] } }],
+    success: false, failureReason: "goal not reached", requiredSun: 50, minInitialSun: 50, mode: "human"
+  });
+  const second = database.recordRepairAttempt({
+    formationText, script, repairNodes, actions: [], success: true, requiredSun: 50, minInitialSun: 50, mode: "human"
+  });
+  assert.equal(first.attempt.success, 0);
+  assert.equal(first.bindings.length, 2);
+  assert.equal(first.actions.length, 1);
+  assert.equal(second.attempt.success, 1);
+  assert.equal(database.db.prepare("SELECT COUNT(*) AS count FROM repair_bindings").get().count, 2);
+  assert.equal(database.db.prepare("SELECT COUNT(*) AS count FROM repair_attempts").get().count, 2);
+  assert.equal(database.db.prepare("SELECT COUNT(*) AS count FROM repair_attempt_bindings").get().count, 4);
+  const storedAction = JSON.parse(first.actions[0].action_json);
+  assert.equal(storedAction.op, "spawn_group");
+  assert.equal(storedAction.groupSize, 2);
+  assert.deepEqual(storedAction.zombies.map((zombie) => zombie.zombieType), ["imp", "cone"]);
+  await database.exportTo(exportedFilename);
+  const exported = new DatabaseSync(exportedFilename, { readOnly: true });
+  assert.equal(exported.prepare("SELECT COUNT(*) AS count FROM repair_attempts").get().count, 2);
+  assert.equal(exported.prepare("SELECT execution_run_id FROM repair_attempts WHERE success=0").get().execution_run_id, null);
+  exported.close();
+  database.close();
+  for (const target of [filename, exportedFilename]) for (const suffix of ["", "-shm", "-wal"]) fs.rmSync(`${target}${suffix}`, { force: true });
+});

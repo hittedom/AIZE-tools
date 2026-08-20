@@ -45,8 +45,12 @@ button:hover { filter:brightness(1.08); } button.secondary { color:var(--text); 
 .plant-options { display:grid; grid-template-columns:repeat(4,1fr); gap:7px; }.plant-option { min-height:112px; padding:7px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:4px; color:var(--text); background:#0b110d; border:1px solid var(--line); }.plant-option:hover,.plant-option:focus-visible { border-color:var(--green); background:#17241a; outline:none; transform:translateY(-1px); }.plant-option .plant-icon { width:auto; height:76px; max-width:72px; object-fit:contain; image-rendering:auto; filter:drop-shadow(0 4px 6px #0009); }.plant-option .empty-plant { display:grid; width:52px; height:70px; place-items:center; border:1px dashed #5d7463; border-radius:8px; color:var(--muted); font-size:30px; }.plant-option strong { max-width:100%; font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }.plant-option small { color:var(--muted); font-size:10px; }
 .toggle { display:flex; align-items:center; gap:9px; color:var(--text); } .toggle input { width:auto; }
 .toggle-feature { width:100%; margin-top:10px; color:var(--text); }.toggle-feature.active-feature { color:#10200f; background:var(--green); box-shadow:0 0 0 1px #c9ffad inset; }
-.speed-control { display:grid; grid-template-columns:auto 90px 1fr; align-items:center; gap:10px; margin-top:10px; color:var(--text); }
-.speed-control select { width:90px; }
+.repair-zombie-types { grid-column:1 / -1; display:flex; flex-wrap:wrap; gap:8px 12px; }
+.repair-zombie-types span { display:inline-flex; align-items:center; gap:4px; }
+.speed-control { display:grid; grid-template-columns:auto minmax(220px,auto) 1fr; align-items:center; gap:10px; margin-top:10px; color:var(--text); }
+.speed-buttons { display:flex; align-items:center; gap:7px; }
+.speed-buttons button { min-width:48px; padding:8px 10px; }
+.speed-buttons button.active-speed { color:#10200f; border-color:var(--green); background:var(--green); box-shadow:0 0 0 1px #c9ffad inset; }
 .speed-control small { color:var(--muted); font-size:11px; }
 .run-hint { margin:12px 0 0; color:var(--muted); font-size:12px; line-height:1.6; }
 pre { white-space:pre-wrap; min-height:180px; padding:14px; border-radius:12px; background:#090e0b; color:#cce7d2; overflow:auto; }

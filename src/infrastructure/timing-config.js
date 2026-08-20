@@ -8,6 +8,8 @@ export const DEFAULT_TIMING_CONFIG = Object.freeze({
   executionTimeoutCs: 60000,
   conditionPollCs: 1,
   defaultPlacementDelayCs: 0,
+  repairActionGroupingWindowCs: 5,
+  repairActionMaxGroupSize: 3,
   preciseDiggerTimingCs: {
     "6": { "1": 587, "2": 470, "3": 352, "4": 235, "5": 117 },
     "7": { "1": 704, "2": 587, "3": 470, "4": 352, "5": 235 },
@@ -28,6 +30,7 @@ export function loadTimingConfig() {
   }
   validatePreciseDiggerTiming(config.preciseDiggerTimingCs);
   if (config.executionTimeoutCs < 1 || config.conditionPollCs < 1) throw new Error("Timing config timeout and poll values must be positive");
+  if (config.repairActionMaxGroupSize < 1 || config.repairActionMaxGroupSize > 3) throw new Error("Timing config repairActionMaxGroupSize must be between 1 and 3");
   return config;
 }
 

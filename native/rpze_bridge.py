@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from contextlib import nullcontext
 from typing import Any
 
@@ -47,23 +48,39 @@ ZOMBIE_ALIASES = {
     "football": "gl", "dancer": "ww", "dancing": "ww",
 }
 ZOMBIE_COSTS = {"xg": 50, "lz": 75, "cg": 75, "tt": 125, "bj": 125, "kg": 125, "tz": 150, "gl": 175, "ww": 350}
+ZOMBIE_TO_NAME = {
+    ZombieType.imp: "imp", ZombieType.conehead: "cone", ZombieType.pole_vaulting: "pole",
+    ZombieType.buckethead: "bucket", ZombieType.bungee: "bungee", ZombieType.digger: "digger",
+    ZombieType.ladder: "ladder", ZombieType.football: "football", ZombieType.dancing: "dancer",
+}
 AUTO_COLLECT_ADDRESS = 0x0043158F
 
 
-def find_pid() -> int | None:
-    configured = os.environ.get("PVZ_PID")
-    if configured:
-        return int(configured)
+def list_pvz_pids() -> list[int]:
     output = subprocess.check_output(
         ["tasklist", "/FI", "IMAGENAME eq PlantsVsZombies.exe", "/FO", "CSV", "/NH"],
         text=True,
         encoding="mbcs",
         errors="replace",
     )
-    for row in csv.reader(io.StringIO(output)):
-        if row and row[0].lower() == "plantsvszombies.exe":
-            return int(row[1])
-    return None
+    return [int(row[1]) for row in csv.reader(io.StringIO(output)) if row and row[0].lower() == "plantsvszombies.exe"]
+
+
+def find_pid() -> int | None:
+    configured = os.environ.get("PVZ_PID")
+    pids = list_pvz_pids()
+    if not pids:
+        return None
+    selected = int(configured) if configured else max(pids)
+    if selected not in pids:
+        raise RuntimeError("The configured PVZ_PID does not identify a running PlantsVsZombies.exe process")
+    for pid in pids:
+        if pid != selected:
+            close_by_pids((pid,))
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline and any(pid != selected for pid in list_pvz_pids()):
+        time.sleep(0.02)
+    return selected
 
 
 class RpzeBackend:
@@ -312,15 +329,29 @@ class RpzeBackend:
                 "hp": plant.hp, "alive": not plant.is_dead, "memoryAddress": plant.base_ptr,
             } for plant in ~self.board.plant_list]
             zombies = []
+            executor_objects = set(self.zombie_ids.values())
             for custom_id, object_id in self.zombie_ids.items():
                 zombie = self.board.zombie_list.find(*object_id)
                 zombies.append({
-                    "id": custom_id, "row": (zombie.row + 1) if zombie else 0, "x": zombie.x if zombie else -1,
+                    "id": custom_id, "source": "executor", "type": ZOMBIE_TO_NAME.get(zombie.type_, "unknown") if zombie else "unknown",
+                    "row": (zombie.row + 1) if zombie else 0, "x": zombie.x if zombie else -1,
                     "hp": sum(max(0, value) for value in (zombie.hp, zombie.accessories_hp_1, zombie.accessories_hp_2)) if zombie else 0,
                     "alive": bool(zombie and not zombie.is_dead),
                     "poleLanded": bool(zombie and zombie.type_ == ZombieType.pole_vaulting and zombie.status == ZombieStatus.pole_vaulting_walking),
                     "memoryAddress": zombie.base_ptr if zombie else 0,
                     "spawnedAtCs": self.zombie_spawn_times[custom_id],
+                })
+            for zombie in ~self.board.zombie_list:
+                object_id = zombie.id.tpl()
+                if zombie.is_dead or object_id in executor_objects:
+                    continue
+                zombies.append({
+                    "id": f"external_{object_id[1]}_{object_id[0]}", "source": "external",
+                    "type": ZOMBIE_TO_NAME.get(zombie.type_, "unknown"), "row": zombie.row + 1, "x": zombie.x,
+                    "hp": sum(max(0, value) for value in (zombie.hp, zombie.accessories_hp_1, zombie.accessories_hp_2)),
+                    "alive": True,
+                    "poleLanded": bool(zombie.type_ == ZombieType.pole_vaulting and zombie.status == ZombieStatus.pole_vaulting_walking),
+                    "memoryAddress": zombie.base_ptr, "spawnedAtCs": self.board.game_time - self.start_game_time,
                 })
             brains = {item.row + 1 for item in ~self.board.griditem_list if item.type_ is GriditemType.brain and not item.is_dead}
             target_rows = [int(row) for row in self.formation["targetRows"]]

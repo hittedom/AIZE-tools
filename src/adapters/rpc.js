@@ -7,15 +7,20 @@ export class JsonRpcAdapter {
   constructor(command, args = [], mode = "current", environment = {}) { this.command = command; this.args = args; this.mode = mode; this.environment = environment; this.sequence = 0; this.pending = new Map(); this.rpcMetrics = new Map(); }
   async connect() {
     if (this.child) return;
-    this.child = spawn(this.command, this.args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, env: { ...process.env, AIZE_RPZE_MODE: this.mode, ...this.environment } });
-    this.child.stderr.on("data", (chunk) => process.stderr.write(`[native] ${chunk}`));
-    readline.createInterface({ input: this.child.stdout }).on("line", (line) => {
+    const child = spawn(this.command, this.args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, env: { ...process.env, AIZE_RPZE_MODE: this.mode, ...this.environment } });
+    this.child = child;
+    child.stderr.on("data", (chunk) => process.stderr.write(`[native] ${chunk}`));
+    readline.createInterface({ input: child.stdout }).on("line", (line) => {
       let message; try { message = JSON.parse(line); } catch { return; }
       const pending = this.pending.get(message.id); if (!pending) return;
       this.pending.delete(message.id);
       message.error ? pending.reject(new AppError("NATIVE_RPC", message.error.message ?? String(message.error), 500)) : pending.resolve(message.result);
     });
-    this.child.on("exit", (code) => { for (const pending of this.pending.values()) pending.reject(new AppError("NATIVE_EXIT", `Native bridge exited: ${code}`, 500)); this.pending.clear(); this.child = null; });
+    child.on("exit", (code) => {
+      for (const pending of this.pending.values()) pending.reject(new AppError("NATIVE_EXIT", `Native bridge exited: ${code}`, 500));
+      this.pending.clear();
+      if (this.child === child) this.child = null;
+    });
     await this.call("ping", {});
   }
   call(method, params) {
@@ -56,6 +61,16 @@ export class JsonRpcAdapter {
     this.child.kill();
     this.child = null;
     return result;
+  }
+  terminate(reason = "Native operation cancelled") {
+    const child = this.child;
+    if (!child) return;
+    const error = new AppError("NATIVE_CANCELLED", reason, 409);
+    for (const pending of this.pending.values()) pending.reject(error);
+    this.pending.clear();
+    this.child = null;
+    child.stdin.destroy();
+    child.kill();
   }
   async close() { if (!this.child) return; try { await this.call("close", {}); } catch {} this.child.kill(); this.child = null; }
 }

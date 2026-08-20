@@ -66,8 +66,10 @@ test("single-lane draft remaps every node and condition to the global row", () =
 });
 
 test("formal single-lane verification can explicitly skip database admission", async () => {
+  let candidateCalls = 0;
   const database = {
-    saveVerified() { throw new Error("saveVerified must not be called"); }
+    saveVerified() { throw new Error("saveVerified must not be called"); },
+    recordSolutionCandidate() { candidateCalls += 1; }
   };
   const service = new AizeService(database, { adapter: "simulator" });
   const language = buildCandidateScript({ id: "imp", mode: "batch", cost: 50, zombies: [{ type: "imp", row: 1, col: 6 }] }, ["h", "h", "h", "h", "h"]);
@@ -77,10 +79,15 @@ test("formal single-lane verification can explicitly skip database admission", a
     trials: 200,
     minSuccessRate: 0.98,
     store: false,
-    simulator: true
+    simulator: true,
+    mode: "single-lane"
   });
   assert.equal(result.stored, false);
   assert.equal(result.storeRequested, false);
+  assert.equal(result.runAllTrials, true);
+  assert.equal(result.trials, 200);
+  assert.equal(result.requestedTrials, 200);
+  assert.equal(candidateCalls, 0);
 });
 
 function storedRow() {

@@ -23,7 +23,7 @@
     </section>
     <section class="panel script-panel">
       <div class="panel-title"><div><span class="step">02</span><h2>可视化解阵</h2></div><span id="validation" class="badge muted">自动生成</span></div>
-      <div class="graph-tools"><button id="add-node">新增放置节点</button><button id="add-precise-digger-node" class="secondary">新增接矿节点</button><button id="add-loop-node" class="secondary">新增循环节点</button><button id="initialize-placement" class="secondary">初始化放置</button><button id="paste-code" class="secondary">粘贴代码</button><button id="validate" class="secondary">检测生成代码</button></div>
+        <div class="graph-tools"><button id="add-node">新增放置节点</button><button id="add-precise-digger-node" class="secondary">新增接矿节点</button><button id="add-loop-node" class="secondary">新增循环节点</button><button id="add-repair-node" class="secondary">新增补僵尸节点</button><button id="initialize-placement" class="secondary">初始化放置</button><button id="paste-code" class="secondary">粘贴代码</button><button id="validate" class="secondary">检测生成代码</button></div>
       <div id="graph" class="graph"></div>
       <div id="visual-nodes" class="visual-nodes"></div>
       <details class="code-panel"><summary>执行语言代码（可粘贴/高级编辑）</summary><textarea id="script" class="code" rows="18" spellcheck="false"></textarea></details>
@@ -31,7 +31,9 @@
     <section class="panel run-panel">
       <div class="panel-title"><div><span class="step">03</span><h2>验证与执行</h2></div></div>
       <label class="toggle"><input id="simulator" type="checkbox"> 批量验证使用内置模拟器（仅调试；默认使用真实游戏跳帧）</label>
-      <button id="auto-collect" class="secondary toggle-feature" type="button">自动收集：读取状态</button>
+        <button id="auto-collect" class="secondary toggle-feature" type="button">自动收集：读取状态</button>
+        <button id="auto-advance" class="secondary toggle-feature" type="button" hidden>自动过关：开启</button>
+        <label id="reset-plan-on-round-label" class="toggle" hidden><input id="reset-plan-on-round" type="checkbox" checked> 跳关重置阵解</label>
       <label for="trials">批量测试次数（正式入库至少 200 次）</label><input id="trials" type="number" min="1" max="1000" value="200">
       <p class="run-hint">批量验证使用 RPZE 跳帧直接推进游戏逻辑；每轮重新布置阵型并把阳光恢复为输入的初始阳光。</p>
       <p class="run-hint">“执行一次”会在所有放置节点完成后继续运行，只有阵型首行指定的目标行脑子全部被吃掉才成功。</p>
@@ -41,6 +43,6 @@
   </main>
   <div id="toast" role="status"></div>
   <div id="plant-picker" class="plant-picker" hidden><div class="picker-head"><strong>选择植物</strong><button id="close-plant-picker" class="icon-button" type="button">×</button></div><div id="plant-options" class="plant-options"></div></div>
-  <script type="module" src="/app.js?v=20260810-2"></script>
+  <script type="module" src="/app.js?v=20260820-2"></script>
 </body>
 </html>

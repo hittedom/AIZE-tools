@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { evaluateCondition } from "../src/domain/conditions.js";
+import { evaluateCondition, zombieGridToPixel, zombiePixelToGrid } from "../src/domain/conditions.js";
 
 const snapshot = {
   timeCs: 100,
@@ -38,6 +38,8 @@ test("magnet-shroom state and remaining countdown conditions", () => {
 test("row completion condition reads completed target rows", () => {
   assert.equal(evaluateCondition({ kind: "row.completed", row: 3 }, { ...snapshot, targetRowsCompleted: [1, 3] }), true);
   assert.equal(evaluateCondition({ kind: "row.completed", row: 5 }, { ...snapshot, targetRowsCompleted: [1, 3] }), false);
+  assert.equal(evaluateCondition({ kind: "row.not_completed", row: 3 }, { ...snapshot, targetRowsCompleted: [1, 3] }), false);
+  assert.equal(evaluateCondition({ kind: "row.not_completed", row: 5 }, { ...snapshot, targetRowsCompleted: [1, 3] }), true);
 });
 
 test("plant slowest-attack timing and memory-order conditions", () => {
@@ -63,7 +65,16 @@ test("pole landing condition reads the post-vault walking phase", () => {
   assert.equal(evaluateCondition({ kind: "zombie.pole.landed", id: "bucket_z1" }, snapshot), false);
 });
 
-test("zombie X condition detects arrival at a coordinate", () => {
+test("zombie grid condition converts decimal cells to native pixels", () => {
+  assert.equal(zombieGridToPixel(5), 400);
+  assert.equal(zombieGridToPixel(9), 720);
+  assert.equal(zombieGridToPixel(5.25), 420);
+  assert.equal(zombiePixelToGrid(420), 5.25);
+  assert.equal(evaluateCondition({ kind: "zombie.grid.lte", id: "pole_z1", value: 5.25 }, snapshot), true);
+  assert.equal(evaluateCondition({ kind: "zombie.grid.lte", id: "pole_z1", value: 5.24 }, snapshot), false);
+});
+
+test("legacy zombie X condition remains compatible", () => {
   assert.equal(evaluateCondition({ kind: "zombie.x.lte", id: "pole_z1", value: 420 }, snapshot), true);
   assert.equal(evaluateCondition({ kind: "zombie.x.lte", id: "pole_z1", value: 419 }, snapshot), false);
 });

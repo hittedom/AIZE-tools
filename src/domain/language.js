@@ -8,8 +8,8 @@ const CONDITIONS = new Set([
   "plant.magnet.sucking", "plant.magnet.countdown.lte", "plant.magnet.any.countdown.lte",
   "plant.attack.slowest", "plant.memory.before", "plant.memory.after",
   "zombie.dead", "zombie.alive", "zombie.spawned", "zombie.hp.lte", "zombie.metal.present", "zombie.metal.removed", "zombie.pole.landed",
-  "zombie.spawn.elapsed.gte", "zombie.x.lte", "zombie.x.gte", "zombie.memory.before",
-  "goal.reached", "board.clear", "row.completed"
+  "zombie.spawn.elapsed.gte", "zombie.grid.lte", "zombie.grid.gte", "zombie.x.lte", "zombie.x.gte", "zombie.memory.before",
+  "goal.reached", "board.clear", "row.completed", "row.not_completed"
 ]);
 
 export function parseScript(input) {
@@ -31,7 +31,7 @@ function validateCondition(condition, path) {
   } else if (condition.kind === "not") {
     validateCondition(condition.condition, `${path}.condition`);
   } else if (condition.kind === "plant.magnet.any.countdown.lte") {
-  } else if (condition.kind === "row.completed") {
+  } else if (condition.kind === "row.completed" || condition.kind === "row.not_completed") {
     assert(Number.isInteger(condition.row) && condition.row >= 1 && condition.row <= 5, "SCRIPT_TARGET_ROW", `${path}.row must be 1-5`);
   } else if (condition.kind === "plant.memory.before" || condition.kind === "plant.memory.after") {
     assert(Number.isInteger(condition.row) && condition.row >= 1 && condition.row <= 5, "SCRIPT_PLANT_ROW", `${path}.row must be 1-5`);
@@ -46,6 +46,9 @@ function validateCondition(condition, path) {
     assert(Number.isInteger(condition.col) && condition.col >= 1 && condition.col <= 5, "SCRIPT_PLANT_COL", `${path}.col ??? 1-5`);
   } else if (condition.kind.startsWith("zombie.")) {
     assert(typeof condition.id === "string" && condition.id, "SCRIPT_ZOMBIE_ID", `${path}.id ????`);
+    if (condition.kind === "zombie.grid.lte" || condition.kind === "zombie.grid.gte") {
+      assert(condition.value >= 0 && condition.value <= 9, "SCRIPT_ZOMBIE_GRID", `${path}.value must be between 0 and 9`);
+    }
   }
   if (condition.kind.endsWith(".lte") || condition.kind.endsWith(".gte")) {
     assert(Number.isFinite(condition.value), "SCRIPT_CONDITION_VALUE", `${path}.value ?????`);

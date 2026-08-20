@@ -1,7 +1,8 @@
 import { createFormationUi } from "./formation-ui.js?v=20260808-7";
-import { createVisualEditor } from "./visual-editor.js?v=20260810-2";
+import { createVisualEditor } from "./visual-editor.js?v=20260820-2";
 import { createIzeCalculatorUi } from "./ize-calculator-ui.js?v=20260808-7";
 import { createSingleLaneQueryUi } from "./single-lane-query-ui.js?v=20260810-1";
+import { rushRoundChanged, shouldResetPlanOnRushSync } from "./rush-mode.js?v=20260813-1";
 
 const $ = (selector) => document.querySelector(selector);
 $("#simulator").checked = false;
@@ -80,33 +81,41 @@ let rushSyncPromise = null;
 let lastRushSnapshot = null;
 let autoCollectEnabled = false;
 const autoCollectPreferenceKey = "aize:auto-collect";
+const autoAdvancePreferenceKey = "aize:auto-advance";
+let autoAdvanceEnabled = localStorage.getItem(autoAdvancePreferenceKey) !== "false";
+const resetPlanOnRoundPreferenceKey = "aize:reset-plan-on-round";
+const resetPlanOnRoundCheckbox = $("#reset-plan-on-round");
+resetPlanOnRoundCheckbox.checked = localStorage.getItem(resetPlanOnRoundPreferenceKey) !== "false";
 const speedControl = document.createElement("label");
 speedControl.className = "speed-control";
-speedControl.innerHTML = '<span>&#27979;&#35797;&#20493;&#36895;</span><select id="game-speed" aria-label="Game speed"></select><small id="game-speed-actual"></small>';
+speedControl.innerHTML = '<span>&#27979;&#35797;&#20493;&#36895;</span><span id="game-speed" class="speed-buttons" role="group" aria-label="Game speed"></span><small id="game-speed-actual"></small>';
 $("#auto-collect").before(speedControl);
-const speedSelect = $("#game-speed");
-for (let multiplier = 1; multiplier <= 10; multiplier += 1) {
-  const option = document.createElement("option");
-  option.value = multiplier;
-  option.textContent = `${multiplier}?`;
-  speedSelect.append(option);
-}
+const speedButtons = [1, 2, 5, 10].map((multiplier) => {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "secondary";
+  button.dataset.multiplier = multiplier;
+  button.textContent = `${multiplier}×`;
+  button.addEventListener("click", () => setGameSpeed(multiplier));
+  $("#game-speed").append(button);
+  return button;
+});
 
-speedSelect.addEventListener("change", async () => {
-  speedSelect.disabled = true;
+async function setGameSpeed(multiplier) {
+  speedButtons.forEach((button) => { button.disabled = true; });
   try {
-    const result = await api("/api/game/speed", { method: "PUT", body: JSON.stringify({ multiplier: Number(speedSelect.value) }) });
+    const result = await api("/api/game/speed", { method: "PUT", body: JSON.stringify({ multiplier }) });
     renderGameSpeed(result);
     toast(`\u6d4b\u8bd5\u500d\u901f\u5df2\u8bbe\u7f6e\u4e3a ${result.multiplier}\u00d7`);
   } catch (error) {
     toast(`\u500d\u901f\u8bbe\u7f6e\u5931\u8d25\uff1a${error.message}`);
   } finally {
-    speedSelect.disabled = false;
+    speedButtons.forEach((button) => { button.disabled = false; });
   }
-});
+}
 
 function renderGameSpeed(result) {
-  speedSelect.value = String(result.multiplier);
+  speedButtons.forEach((button) => button.classList.toggle("active-speed", Number(button.dataset.multiplier) === Number(result.multiplier)));
   $("#game-speed-actual").textContent = `${result.frameDurationMs}ms / \u5b9e\u9645 ${Number(result.actualMultiplier).toFixed(2)}\u00d7`;
 }
 
@@ -127,6 +136,25 @@ function setAutoCollectButton(enabled) {
   button.textContent = `自动收集：${enabled ? "开启" : "关闭"}`;
   button.classList.toggle("active-feature", enabled);
 }
+
+$("#auto-advance").addEventListener("click", () => {
+  autoAdvanceEnabled = !autoAdvanceEnabled;
+  localStorage.setItem(autoAdvancePreferenceKey, String(autoAdvanceEnabled));
+  renderAutoAdvance();
+  toast(autoAdvanceEnabled ? "自动过关已开启" : "自动过关已关闭，吃完五个脑子后停留当前关卡");
+});
+
+function renderAutoAdvance() {
+  const button = $("#auto-advance");
+  button.hidden = workspaceModeSelect.value !== "rush";
+  button.textContent = `自动过关：${autoAdvanceEnabled ? "开启" : "关闭"}`;
+  button.classList.toggle("active-feature", autoAdvanceEnabled);
+}
+
+resetPlanOnRoundCheckbox.addEventListener("change", () => {
+  localStorage.setItem(resetPlanOnRoundPreferenceKey, String(resetPlanOnRoundCheckbox.checked));
+  toast(resetPlanOnRoundCheckbox.checked ? "跳关后将重置阵解" : "跳关后将保留当前阵解");
+});
 
 $("#query").addEventListener("click", async () => {
   try {
@@ -198,6 +226,8 @@ function renderWorkspaceMode() {
   $("#run").textContent = rushing ? "执行当前关卡" : singleLane ? "单破测试一次" : "执行一次";
   $("#verify").textContent = singleLane ? "单破验证并入库" : "批量验证并择优入库";
   $("#run").title = rushing ? "不重置植物、僵尸、脑子和阳光，直接在当前场地执行阵解" : singleLane ? "使用第一路单行阵型、第一路脑子和输入阳光执行一次" : "按输入阵型和阳光重置场地后执行";
+  renderAutoAdvance();
+  $("#reset-plan-on-round-label").hidden = !rushing;
 }
 
 function syncRushFormation(force = false) {
@@ -205,10 +235,16 @@ function syncRushFormation(force = false) {
   if (rushSyncPromise) return rushSyncPromise;
   const operation = (async () => {
     const snapshot = await api("/api/game/snapshot");
-    const changed = force || !lastRushSnapshot || snapshot.endlessRound !== lastRushSnapshot.endlessRound || snapshot.timeCs < lastRushSnapshot.timeCs;
+    const previousSnapshot = lastRushSnapshot;
+    const roundChanged = rushRoundChanged(previousSnapshot, snapshot);
+    const changed = force || !previousSnapshot || roundChanged || snapshot.timeCs < previousSnapshot.timeCs;
     lastRushSnapshot = { endlessRound: snapshot.endlessRound, timeCs: snapshot.timeCs };
     if (!changed) return false;
     await readCurrentFormation({ silent: true });
+    if (shouldResetPlanOnRushSync(previousSnapshot, snapshot, resetPlanOnRoundCheckbox.checked)) {
+      visualEditor.resetPlan();
+      toast(`已进入第 ${snapshot.endlessRound} 关，阵解已重置`);
+    }
     return true;
   })();
   rushSyncPromise = operation;
@@ -239,19 +275,21 @@ $("#verify").addEventListener("click", () => run(true, true));
 verifyNoStoreButton.addEventListener("click", () => run(true, false));
 
 async function run(verify, store = true) {
+  if (gameOperationBusy) return;
+  gameOperationBusy = true;
+  setExecutionButtonsDisabled(true);
   const rushExecution = !verify && workspaceModeSelect.value === "rush";
   const rushMode = workspaceModeSelect.value === "rush";
   if (rushMode) {
-    gameOperationBusy = true;
     if (rushSyncPromise) await rushSyncPromise.catch(() => {});
   }
   if (!await visualEditor.validateCode()) {
     gameOperationBusy = false;
+    setExecutionButtonsDisabled(false);
     return;
   }
   const output = $("#result");
   output.textContent = verify ? "批量验证中…" : rushExecution ? "正在当前关卡直接执行…" : "正在重置当前游戏并执行…";
-  gameOperationBusy = true;
   try {
     const data = await api(verify ? "/api/solutions/verify" : "/api/executions", {
       method: verify ? "PUT" : "POST",
@@ -262,7 +300,8 @@ async function run(verify, store = true) {
         store: verify ? store : undefined,
         simulator: verify && $("#simulator").checked,
         mode: rushExecution ? "rush" : workspaceModeSelect.value === "single-lane" ? "single-lane" : "human",
-        resetField: !rushExecution
+        resetField: !rushExecution,
+        autoAdvance: rushExecution ? autoAdvanceEnabled : false
       })
     });
     output.textContent = verify ? formatVerification(data) : formatExecution(data);
@@ -270,15 +309,22 @@ async function run(verify, store = true) {
     output.textContent = `失败：${error.message}`;
   } finally {
     gameOperationBusy = false;
+    setExecutionButtonsDisabled(false);
     if (rushExecution) {
       setTimeout(() => syncRushFormation().catch(() => {}), 300);
     }
   }
 }
 
+function setExecutionButtonsDisabled(disabled) {
+  $("#run").disabled = disabled;
+  $("#verify").disabled = disabled;
+  verifyNoStoreButton.disabled = disabled;
+}
+
 function formatExecution(data) {
   return data.success
-    ? `是否成功：是\n执行时间：${data.durationCs} cs\n剩余阳光：${data.sunRemaining}\n消耗阳光：${data.sunSpent}`
+    ? `是否成功：是\n执行时间：${data.durationCs} cs\n剩余阳光：${data.sunRemaining}\n消耗阳光：${data.sunSpent}${data.autoAdvancePausedForGift ? "\n本关有礼物：已暂停自动跳关，请点击游戏中的礼物进入下一关" : ""}`
     : `是否成功：否\n失败原因：${data.failureReason}\n执行时间：${data.durationCs} cs\n剩余阳光：${data.sunRemaining}`;
 }
 

@@ -78,6 +78,181 @@ test("visual sunflower remaining-sun condition is evaluated during node scheduli
   assert.equal(spawned, true);
 });
 
+test("repair observer records external zombies without spawning them", async () => {
+  let timeCs = 0;
+  let spawnCalls = 0;
+  const adapter = {
+    async start() {},
+    async snapshot() {
+      const external = timeCs >= 1 ? [{ id: "external-1", source: "external", type: "cone", row: 1, col: 6, x: 600, hp: 640, alive: true, memoryAddress: 9000 }] : [];
+      return { timeCs, sun: 150, plants: [{ code: "h", row: 1, col: 1, hp: 300, alive: true }], zombies: external, goalReached: timeCs >= 2, targetRowsCompleted: timeCs >= 2 ? [1] : [] };
+    },
+    async step(cs) { timeCs += cs; },
+    async spawn() { spawnCalls += 1; return { ok: true }; },
+    async close() {}
+  };
+  const repairScript = {
+    version: 1,
+    entry: "success",
+    meta: { editor: "aize-visual-v1", executionTimeoutCs: 20, visualNodes: [{ id: "repair-1", nodeMode: "repair_observe", row: 1, conditionRows: [], allowedZombieTypes: ["cone"], purpose: { kind: "row_completed", row: 1 } }] },
+    nodes: { success: { actions: [], transition: { type: "finish", result: "success" } } }
+  };
+  const result = await executeScript({ formation, script: repairScript, adapter, requireGoal: true, advanceRoundOnSuccess: false });
+  assert.equal(result.success, true);
+  assert.equal(spawnCalls, 0);
+  assert.equal(result.repairObservations.length, 1);
+  assert.equal(result.repairObservations[0].repairNodeId, "repair-1");
+  assert.equal(result.repairObservations[0].action.op, "spawn_group");
+  assert.equal(result.repairObservations[0].action.groupSize, 1);
+  assert.equal(result.repairObservations[0].action.zombies[0].zombieType, "cone");
+  assert.equal(result.repairObservations[0].snapshotBefore.timeCs, 0);
+  assert.deepEqual(result.repairObservations[0].snapshotBefore.zombies, []);
+});
+
+test("repair observer groups up to three external zombies inside the configured window", async () => {
+  let timeCs = 0;
+  const adapter = {
+    async start() {},
+    async snapshot() {
+      const zombies = [];
+      if (timeCs >= 1) zombies.push({ id: "external-1", source: "external", type: "imp", row: 1, col: 6, x: 600, alive: true, memoryAddress: 9101 });
+      if (timeCs >= 2) zombies.push({ id: "external-2", source: "external", type: "cone", row: 1, col: 7, x: 700, alive: true, memoryAddress: 9102 });
+      if (timeCs >= 4) zombies.push({ id: "external-3", source: "external", type: "bucket", row: 1, col: 8, x: 800, alive: true, memoryAddress: 9103 });
+      return { timeCs, sun: 500, plants: [], zombies, goalReached: timeCs >= 6, targetRowsCompleted: timeCs >= 6 ? [1] : [] };
+    },
+    async step(cs) { timeCs += cs; },
+    async close() {}
+  };
+  const repairScript = {
+    version: 1,
+    entry: "success",
+    meta: { editor: "aize-visual-v1", executionTimeoutCs: 20, visualNodes: [{ id: "repair-1", nodeMode: "repair_observe", row: 1, conditionRows: [], allowedZombieTypes: ["imp", "cone", "bucket"] }] },
+    nodes: { success: { actions: [], transition: { type: "finish", result: "success" } } }
+  };
+  const result = await executeScript({
+    formation, script: repairScript, adapter, requireGoal: true, advanceRoundOnSuccess: false,
+    timingConfig: { repairActionGroupingWindowCs: 5, repairActionMaxGroupSize: 3 }
+  });
+  assert.equal(result.repairObservations.length, 1);
+  assert.equal(result.repairObservations[0].action.groupSize, 3);
+  assert.equal(result.repairObservations[0].action.totalSunCost, 250);
+  assert.deepEqual(result.repairObservations[0].action.zombies.map((zombie) => zombie.zombieType), ["imp", "cone", "bucket"]);
+  assert.deepEqual(result.repairObservations[0].action.zombies.map((zombie) => zombie.observedAtCs), [1, 2, 4]);
+  assert.equal(result.repairObservations[0].snapshotBefore.timeCs, 0);
+});
+
+test("repair observer starts another action group after the window or size limit", async () => {
+  let timeCs = 0;
+  const adapter = {
+    async start() {},
+    async snapshot() {
+      const spawnTimes = [1, 2, 3, 4, 10];
+      const zombies = spawnTimes.filter((spawnedAt) => timeCs >= spawnedAt).map((spawnedAt, index) => ({
+        id: `external-${index + 1}`, source: "external", type: "imp", row: 1, col: 6 + index, x: 600 + index * 10,
+        alive: true, memoryAddress: 9200 + index, spawnedAtCs: spawnedAt
+      }));
+      return { timeCs, sun: 500, plants: [], zombies, goalReached: timeCs >= 11, targetRowsCompleted: timeCs >= 11 ? [1] : [] };
+    },
+    async step(cs) { timeCs += cs; },
+    async close() {}
+  };
+  const repairScript = {
+    version: 1,
+    entry: "success",
+    meta: { editor: "aize-visual-v1", executionTimeoutCs: 20, visualNodes: [{ id: "repair-1", nodeMode: "repair_observe", row: 1, conditionRows: [], allowedZombieTypes: ["imp"] }] },
+    nodes: { success: { actions: [], transition: { type: "finish", result: "success" } } }
+  };
+  const result = await executeScript({
+    formation, script: repairScript, adapter, requireGoal: true, advanceRoundOnSuccess: false,
+    timingConfig: { repairActionGroupingWindowCs: 5, repairActionMaxGroupSize: 3 }
+  });
+  assert.deepEqual(result.repairObservations.map((observation) => observation.action.groupSize), [3, 1, 1]);
+  assert.deepEqual(result.repairObservations.map((observation) => observation.observedAtCs), [1, 4, 10]);
+});
+
+test("repair grouping window is measured from the first zombie in the action group", async () => {
+  let timeCs = 0;
+  const adapter = {
+    async start() {},
+    async snapshot() {
+      const spawnTimes = [1, 5, 9];
+      const zombies = spawnTimes.filter((spawnedAt) => timeCs >= spawnedAt).map((spawnedAt, index) => ({
+        id: `external-chain-${index}`, source: "external", type: "imp", row: 1, col: 6 + index,
+        x: 600 + index * 10, alive: true, memoryAddress: 9300 + index
+      }));
+      return { timeCs, sun: 500, plants: [], zombies, goalReached: timeCs >= 10, targetRowsCompleted: timeCs >= 10 ? [1] : [] };
+    },
+    async step(cs) { timeCs += cs; },
+    async close() {}
+  };
+  const repairScript = {
+    version: 1, entry: "success",
+    meta: { editor: "aize-visual-v1", executionTimeoutCs: 20, visualNodes: [{ id: "repair-1", nodeMode: "repair_observe", row: 1, conditionRows: [], allowedZombieTypes: ["imp"] }] },
+    nodes: { success: { actions: [], transition: { type: "finish", result: "success" } } }
+  };
+  const result = await executeScript({
+    formation, script: repairScript, adapter, requireGoal: true, advanceRoundOnSuccess: false,
+    timingConfig: { repairActionGroupingWindowCs: 5, repairActionMaxGroupSize: 3 }
+  });
+  assert.deepEqual(result.repairObservations.map((observation) => observation.action.groupSize), [2, 1]);
+});
+
+test("external human placement creates an implicit repair observation without an explicit repair node", async () => {
+  let timeCs = 0;
+  let spawned = false;
+  const adapter = {
+    async start() {},
+    async snapshot() {
+      const zombies = [];
+      if (spawned) zombies.push({ id: "n1_z1", source: "executor", type: "imp", row: 1, alive: timeCs < 3 });
+      if (timeCs >= 2) zombies.push({ id: "external-human", source: "external", type: "cone", row: 2, col: 7, x: 700, alive: true, memoryAddress: 9400 });
+      return { timeCs, sun: 500, plants: [], zombies, goalReached: timeCs >= 4, targetRowsCompleted: timeCs >= 4 ? [1] : [] };
+    },
+    async spawn() { spawned = true; return { ok: true }; },
+    async step(cs) { timeCs += cs; },
+    async close() {}
+  };
+  const scriptWithoutRepair = {
+    version: 1,
+    entry: "success",
+    meta: { editor: "aize-visual-v1", executionTimeoutCs: 20, visualNodes: [
+      { id: "n1", zombieType: "imp", row: 1, col: 6, conditionRows: [] },
+      { id: "n2", zombieType: "cone", row: 1, col: 6, conditionRows: [[{ kind: "plant_alive", plantRow: 5, plantCol: 5 }]] },
+      { id: "n3", zombieType: "bucket", row: 1, col: 6, conditionRows: [[{ kind: "node_finished", reference: "n1" }]] }
+    ] },
+    nodes: { success: { actions: [], transition: { type: "finish", result: "success" } } }
+  };
+  const result = await executeScript({ formation, script: scriptWithoutRepair, adapter, requireGoal: true, advanceRoundOnSuccess: false });
+  assert.equal(result.success, true);
+  assert.equal(result.repairObservations.length, 1);
+  assert.equal(result.repairObservations[0].implicit, true);
+  assert.equal(result.repairObservations[0].row, 2);
+  assert.equal(result.repairObservations[0].insertionBeforeNodeId, "n3");
+  assert.equal(result.repairObservations[0].action.zombies[0].zombieType, "cone");
+});
+
+test("an explicit repair observer prevents duplicate implicit recording", async () => {
+  let timeCs = 0;
+  const adapter = {
+    async start() {},
+    async snapshot() {
+      const zombies = timeCs >= 1 ? [{ id: "external-explicit", source: "external", type: "imp", row: 3, col: 6, x: 600, alive: true, memoryAddress: 9500 }] : [];
+      return { timeCs, sun: 500, plants: [], zombies, goalReached: timeCs >= 2, targetRowsCompleted: timeCs >= 2 ? [1] : [] };
+    },
+    async step(cs) { timeCs += cs; },
+    async close() {}
+  };
+  const repairScript = {
+    version: 1, entry: "success",
+    meta: { editor: "aize-visual-v1", executionTimeoutCs: 20, visualNodes: [{ id: "repair-3", nodeMode: "repair_observe", row: 3, conditionRows: [], allowedZombieTypes: ["imp"] }] },
+    nodes: { success: { actions: [], transition: { type: "finish", result: "success" } } }
+  };
+  const result = await executeScript({ formation, script: repairScript, adapter, requireGoal: true, advanceRoundOnSuccess: false });
+  assert.equal(result.repairObservations.length, 1);
+  assert.equal(result.repairObservations[0].repairNodeId, "repair-3");
+  assert.equal(result.repairObservations[0].implicit, false);
+});
+
 test("????????", async () => {
   const lowSun = structuredClone(formation); lowSun.initialSun = 10;
   const result = await executeScript({ formation: lowSun, script, adapter: new SimulatorAdapter(1) });
@@ -140,6 +315,25 @@ test("batch verification stops once the requested success rate is impossible", a
   assert.equal(summary.trials, 5);
   assert.equal(summary.requestedTrials, 200);
   assert.equal(starts, 5);
+});
+
+test("run-all batch verification completes every requested trial after failure threshold", async () => {
+  let starts = 0;
+  const adapter = {
+    async start() { starts += 1; },
+    async snapshot() { return { timeCs: 0, sun: 500, plants: [], zombies: [], goalReached: false, targetRowsCompleted: [] }; },
+    async close() {}
+  };
+  const rejected = { version: 1, entry: "failure", nodes: { failure: { actions: [], transition: { type: "finish", result: "failure", reason: "rejected" } } } };
+  const summary = await runTrials({
+    formation, script: rejected, trials: 20, minSuccessRate: 0.98, sharedAdapter: adapter,
+    closeSharedAdapter: false, requireGoal: false, runAllTrials: true
+  });
+  assert.equal(summary.accepted, false);
+  assert.equal(summary.trials, 20);
+  assert.equal(summary.requestedTrials, 20);
+  assert.equal(summary.ranAllTrials, true);
+  assert.equal(starts, 20);
 });
 
 test("single execution can succeed after placement while verification still requires the goal", async () => {
@@ -289,7 +483,7 @@ test("visual executor succeeds immediately when the goal is reached with optiona
   assert.equal(adapter.timeCs, 2);
 });
 
-test("visual executor places a node when the referenced zombie reaches X", async () => {
+test("visual executor places a node when the referenced zombie reaches a grid boundary", async () => {
   const adapter = priorityAdapter(125);
   adapter.snapshot = async function snapshot() {
     return {
@@ -297,12 +491,12 @@ test("visual executor places a node when the referenced zombie reaches X", async
       sun: this.sun,
       goalReached: false,
       plants: [],
-      zombies: this.zombies.map((zombie) => ({ ...zombie, x: zombie.id === "n1_z1" ? 420 : 600 }))
+      zombies: this.zombies.map((zombie) => ({ ...zombie, x: zombie.id === "n1_z1" ? 368 : 600 }))
     };
   };
   const visualNodes = [
     { id: "n1", zombieType: "imp", row: 1, col: 6, conditionRows: [] },
-    { id: "n2", zombieType: "imp", row: 1, col: 6, conditionRows: [[{ kind: "node_x_lte", reference: "n1", value: 420 }]] }
+    { id: "n2", zombieType: "imp", row: 1, col: 6, conditionRows: [[{ kind: "node_x_lte", reference: "n1", value: 4.6 }]] }
   ];
   const currentFormation = structuredClone(formation);
   currentFormation.initialSun = 125;
@@ -431,6 +625,30 @@ test("bundled nodes use the first condition and wait for total sun", async () =>
   assert.equal(result.success, true);
   assert.equal(adapter.timeCs, 1);
   assert.deepEqual(adapter.spawns, [["n1_z1", "n2_z1"]]);
+});
+
+test("a node can bundle with any earlier placement node", async () => {
+  const adapter = priorityAdapter(175);
+  const visualNodes = [
+    { id: "n1", zombieType: "cone", row: 1, col: 6, conditionRows: [] },
+    { id: "n2", zombieType: "imp", row: 2, col: 6, conditionRows: [] },
+    { id: "n3", zombieType: "imp", row: 3, col: 6, bundleTarget: "n1", bundleWithPrevious: true, placementDelayCs: 0 }
+  ];
+  const result = await executeScript({ formation: { ...formation, initialSun: 175 }, script: visualScript(visualNodes), adapter, requireGoal: false });
+  assert.equal(result.success, true);
+  assert.deepEqual(adapter.spawns, [["n1_z1", "n3_z1"], ["n2_z1"]]);
+});
+
+test("bundled placement delay starts after the selected target is placed", async () => {
+  const adapter = priorityAdapter(125);
+  const visualNodes = [
+    { id: "n1", zombieType: "cone", row: 1, col: 6, conditionRows: [] },
+    { id: "n2", zombieType: "imp", row: 2, col: 6, bundleTarget: "n1", bundleWithPrevious: true, placementDelayCs: 3 }
+  ];
+  const result = await executeScript({ formation: { ...formation, initialSun: 125 }, script: visualScript(visualNodes), adapter, requireGoal: false });
+  assert.equal(result.success, true);
+  assert.deepEqual(adapter.spawns, [["n1_z1"], ["n2_z1"]]);
+  assert.equal(adapter.zombies.find((zombie) => zombie.id === "n2_z1").spawnedAtCs, 3);
 });
 
 test("visual condition rows require every condition inside one row", async () => {

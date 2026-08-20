@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { parseScript, scriptTemplate } from "../src/domain/language.js";
-import { compileNodeCondition, compileVisualCondition, defaultVisualCondition, hpToPeas, instantiateTemplateNodes, metalNodeCandidates, migrateConditionModel, normalizeReferences, peasToHp, preciseDiggerCountdownCs, summarizeNode, templateNameExists, translateScriptToVisualNodes, visualBundledSunThreshold, visualConditionDefaultValue } from "../public/visual-editor.js";
+import { compileNodeCondition, compileVisualCondition, defaultVisualCondition, hpToPeas, instantiateTemplateNodes, metalNodeCandidates, migrateConditionModel, nodeReferenceLabel, normalizeReferences, peasToHp, pixelToGridPosition, preciseDiggerCountdownCs, summarizeNode, templateNameExists, translateScriptToVisualNodes, visualAutomaticSunThreshold, visualBundledSunThreshold, visualConditionDefaultValue } from "../public/visual-editor.js";
 import { PLANTS, ZOMBIES } from "../public/plant-data.js";
 import { zombieCost } from "../src/domain/zombies.js";
 
@@ -35,6 +35,14 @@ test("visual editor trigger conditions are valid", () => {
       }
     }
   };
+  assert.doesNotThrow(() => parseScript(script));
+});
+
+test("row-not-completed conditions compile and validate", () => {
+  assert.deepEqual(defaultVisualCondition([], "row_not_completed"), { kind: "row_not_completed", row: 1 });
+  assert.deepEqual(compileVisualCondition({ kind: "row_not_completed", row: 4 }), { kind: "row.not_completed", row: 4 });
+  const script = scriptTemplate();
+  script.nodes.wait_goal.actions[0].until = { kind: "row.not_completed", row: 4 };
   assert.doesNotThrow(() => parseScript(script));
 });
 
@@ -127,6 +135,15 @@ test("precise digger magnet countdown defaults to 587cs", () => {
   assert.equal(visualConditionDefaultValue("plant_magnet_countdown_lte"), 587);
 });
 
+test("precise digger defaults to emergence column one", () => {
+  const node = migrateConditionModel({ id: "n2", nodeMode: "precise_digger", col: 8 }, 1);
+  assert.equal(node.emergeCol, 1);
+});
+
+test("node references include id, zombie type, and position", () => {
+  assert.equal(nodeReferenceLabel({ id: "n7", zombieType: "cone", row: 3, col: 6 }), "n7 · 路障僵尸 · 3-6");
+});
+
 test("precise digger timing table uses placement-to-emergence distance", () => {
   assert.equal(preciseDiggerCountdownCs(8, 3), 587);
   assert.equal(preciseDiggerCountdownCs(6, 5), 117);
@@ -203,8 +220,10 @@ test("pole landing visual condition only references a pole node", () => {
   const references = [{ id: "n1", zombieType: "bucket" }, { id: "n2", zombieType: "pole" }];
   assert.deepEqual(defaultVisualCondition(references, "node_pole_landed"), { kind: "node_pole_landed", reference: "n2" });
   assert.deepEqual(compileVisualCondition({ kind: "node_pole_landed", reference: "n2" }), { kind: "zombie.pole.landed", id: "n2_z1" });
-  assert.deepEqual(defaultVisualCondition(references, "node_x_lte"), { kind: "node_x_lte", reference: "n2", value: 500 });
-  assert.deepEqual(compileVisualCondition({ kind: "node_x_lte", reference: "n2", value: 430 }), { kind: "zombie.x.lte", id: "n2_z1", value: 430 });
+  assert.deepEqual(defaultVisualCondition(references, "node_x_lte"), { kind: "node_x_lte", reference: "n2", value: 5 });
+  assert.deepEqual(compileVisualCondition({ kind: "node_x_lte", reference: "n2", value: 6.25 }), { kind: "zombie.grid.lte", id: "n2_z1", value: 6.25 });
+  assert.equal(pixelToGridPosition(400), 5);
+  assert.equal(pixelToGridPosition(420), 5.25);
 });
 
 test("plant and zombie stack visual conditions compile left-address-before-right", () => {
@@ -234,6 +253,26 @@ test("template insertion remaps internal node references", () => {
   assert.equal(result.nodes[1].terminationCondition.reference, "n5");
   assert.equal(result.nodes[1].bundleWithPrevious, true);
   assert.equal(result.sequence, 6);
+});
+
+test("template insertion remaps arbitrary bundle targets", () => {
+  const result = instantiateTemplateNodes([
+    { id: "root", zombieType: "cone", row: 1, conditionRows: [] },
+    { id: "middle", zombieType: "imp", row: 2, conditionRows: [] },
+    { id: "follower", zombieType: "imp", row: 3, bundleTarget: "root", bundleWithPrevious: true, placementDelayCs: 10 }
+  ], 4);
+  assert.equal(result.nodes[2].bundleTarget, "n5");
+  assert.equal(result.nodes[2].bundleWithPrevious, true);
+});
+
+test("legacy previous-node bundles migrate to an explicit target", () => {
+  const nodes = [
+    { id: "n1", zombieType: "cone" },
+    { id: "n2", zombieType: "imp" },
+    { id: "n3", zombieType: "imp", bundleWithPrevious: true }
+  ];
+  normalizeReferences(nodes);
+  assert.equal(nodes[2].bundleTarget, "n2");
 });
 
 test("template insertion remaps both zombie-stack selectors", () => {
@@ -368,4 +407,21 @@ test("sun nested inside OR is not mistranslated as a global condition", () => {
     }
   };
   assert.throws(() => translateScriptToVisualNodes(script), /sun\.gte inside OR/);
+});
+
+test("repair observer nodes do not add an automatic sun condition", () => {
+  const node = { id: "repair-1", nodeMode: "repair_observe", row: 3, conditionRows: [], sunThreshold: null, purpose: { kind: "row_completed" } };
+  assert.equal(compileNodeCondition(node), null);
+  assert.equal(visualAutomaticSunThreshold(node), 0);
+  assert.match(summarizeNode(node), /记录用户手动补僵尸/);
+});
+
+test("reference normalization skips repair observer nodes", () => {
+  const nodes = [
+    { id: "n1", zombieType: "imp" },
+    { id: "repair-1", nodeMode: "repair_observe", row: 1 },
+    { id: "n2", zombieType: "cone", conditionRows: [[{ kind: "node_finished", reference: "repair-1" }]] }
+  ];
+  normalizeReferences(nodes);
+  assert.equal(nodes[2].conditionRows[0][0].reference, "n1");
 });

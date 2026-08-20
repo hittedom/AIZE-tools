@@ -12,4 +12,4 @@
 - `GET /api/game/formation`：读取当前游戏阵型。
 - `POST /api/auto-run`：AI 自动冲关保留接口。
 
-主要请求字段：`formationText`、`language`、`simulator`、`mode`；批量验证增加 `trials`。错误统一返回 `{ error: { code, message, details } }`。
+主要请求字段：`formationText`、`language`、`simulator`、`mode`；`POST /api/executions` 在冲关模式可传 `autoAdvance`，默认 `true`；批量验证增加 `trials` 和 `store`。当 `mode="single-lane"` 且 `store=false` 时，验证始终跑满 `trials`，并且不写入正式解表或候选表。错误统一返回 `{ error: { code, message, details } }`。
